@@ -1,7 +1,7 @@
 {
-  "version": "4.1.2",
+  "version": "4.1.3",
   "date": "2026-12-07",
-  "notes": "Что нового в 4.1.2\n\n- Кнопка «Отчёт для разработчика» над журналом: сохраняет на рабочий стол один файл с журналом и снимками последних открытых страниц. Если сайт не открылся или фото скачались не так — отправьте этот файл.\n- Программа распознаёт ещё два вида страниц-заглушек (проверка Mobile.de и блокировка Cloudflare) и в этих случаях сама открывает обычное окно браузера.\n- На экране ноутбука журнал стал выше.",
-  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.1.2/PhotoGrabber-Setup-4.1.2.exe",
-  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.1.2/PhotoGrabberFree-Setup-4.1.2.exe"
+  "notes": "Что нового в 4.1.3\n\n- На экране ноутбука журнал операций стал выше: список ссылок больше не занимает пол-окна.\n- Кнопка «Отчёт для разработчика» над журналом: сохраняет на рабочий стол один файл с журналом и снимками последних открытых страниц. Если сайт не открылся или фото скачались не так — отправьте этот файл.\n- Программа распознаёт ещё два вида страниц-заглушек (проверка Mobile.de и блокировка Cloudflare) и в этих случаях сама открывает обычное окно браузера.",
+  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.1.3/PhotoGrabber-Setup-4.1.3.exe",
+  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.1.3/PhotoGrabberFree-Setup-4.1.3.exe"
 }
