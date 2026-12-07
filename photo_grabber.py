@@ -194,7 +194,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.1.2"
+VERSION = "4.1.3"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -4709,6 +4709,11 @@ class URLList(ctk.CTkScrollableFrame):
     def __init__(self, master, **kw):
         kw.setdefault("fg_color", "transparent")
         super().__init__(master, corner_radius=10, **kw)
+        try:
+            # полоса прокрутки по умолчанию 200 px и не даёт списку стать ниже — снимаем это ограничение
+            self._scrollbar.configure(height=0)
+        except Exception:
+            pass
         self.entries = []
         self.add_row()
     
@@ -5393,7 +5398,7 @@ class App(ctk.CTk):
         bc.pack(side="left")
         add_tip(bc, "Убрать все ссылки")
         
-        self.url_list = URLList(url_card, height=64 if self._compact else 140)
+        self.url_list = URLList(url_card, height=60 if self._compact else 190)
         self.url_list.pack(fill="x", padx=16, pady=(0, 14))
         
         self.stats_widget = StatsWidget(main)
