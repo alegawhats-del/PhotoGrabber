@@ -1,0 +1,11 @@
+requests
+selenium
+webdriver-manager
+undetected-chromedriver
+setuptools
+pillow
+numpy
+onnxruntime
+regex
+customtkinter
+CTkToolTip

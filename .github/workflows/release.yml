@@ -1,0 +1,143 @@
+name: release
+
+# Push to main -> if VERSION in photo_grabber.py has no release yet:
+# build both editions, self-test them, make installers, publish the release, update version.json.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - version.json
+      - README.md
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          $ver = python tools/get_version.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          gh release view "v$ver" --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            Write-Host "Release v$ver already exists - nothing to build."
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Building v$ver"
+          }
+          exit 0
+
+      - name: Install dependencies
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build (pro)
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          Set-Content -Path _edition.py -Value 'EDITION = "pro"' -Encoding ascii
+          $env:PG_EDITION = "pro"
+          pyinstaller photo_grabber.spec --noconfirm --clean
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Build (free)
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          Set-Content -Path _edition.py -Value 'EDITION = "free"' -Encoding ascii
+          $env:PG_EDITION = "free"
+          pyinstaller photo_grabber.spec --noconfirm
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Self-test both builds
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $report = Join-Path $env:TEMP "photograbber_selftest.txt"
+          foreach ($pair in @(@("PhotoGrabber", "pro"), @("PhotoGrabberFree", "free"))) {
+            $dir = $pair[0]; $edition = $pair[1]
+            $exe = Join-Path (Resolve-Path "dist/$dir") "Photo Grabber PRO.exe"
+            $shot = Join-Path (Resolve-Path "shots") "$edition.png"
+            if (Test-Path $report) { Remove-Item $report }
+            $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "--shot=$shot" -PassThru
+            if (-not $p.WaitForExit(180000)) { $p.Kill(); Write-Host "${edition}: self-test timed out"; exit 1 }
+            if (-not (Test-Path $report)) { Write-Host "${edition}: no self-test report"; exit 1 }
+            $text = Get-Content $report -Raw -Encoding UTF8
+            Write-Host "${edition}: $text"
+            if (-not $text.StartsWith("OK $(${env:PG_VER}) $edition ")) { exit 1 }
+          }
+        env:
+          PG_VER: ${{ steps.ver.outputs.version }}
+
+      - name: Upload window screenshots
+        if: always() && steps.ver.outputs.exists == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: shots
+          if-no-files-found: ignore
+
+      - name: Build installers
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          Set-Content -Path "dist/PhotoGrabber/installed.flag" -Value "1" -Encoding ascii
+          Set-Content -Path "dist/PhotoGrabberFree/installed.flag" -Value "1" -Encoding ascii
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          $ver = "${{ steps.ver.outputs.version }}"
+          & $iscc "/DAppVer=$ver" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $iscc "/DAppVer=$ver" /DFree installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem out | Format-Table Name, @{n="MB"; e={[math]::Round($_.Length / 1MB, 1)}}
+
+      - name: Publish release
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          gh release create "v$ver" "out/PhotoGrabber-Setup-$ver.exe" "out/PhotoGrabberFree-Setup-$ver.exe" `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --title "Photo Grabber PRO $ver" --notes-file NOTES.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Update version.json
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          python tools/bump_manifest.py "${{ steps.ver.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git commit -m "version.json: ${{ steps.ver.outputs.version }} [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main

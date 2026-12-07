@@ -1,0 +1,5911 @@
+# dw_foto_site_3.0_PRO_AI_ONNX_GUI.py
+# -*- coding: utf-8 -*-
+
+"""
+Photo Grabber PRO v3.4
+- Встроенная AI модель (ONNX CLIP)
+- Поддержка AutoScout24 и Otomoto.pl
+- Извлечение информации об автомобиле
+- Thread-safe статистика
+"""
+
+import os
+import re
+import sys
+import json
+import time
+import threading
+import logging
+import traceback
+import hashlib
+import subprocess
+import ctypes
+import gc
+from io import BytesIO
+from datetime import datetime
+from urllib.parse import urlparse, urljoin, urlunparse
+from pathlib import Path
+from queue import Queue, Empty
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from typing import Optional, List, Dict, Callable, Tuple, Set
+from threading import Thread, Event, Lock
+import requests
+from PIL import Image, ImageTk, ImageEnhance, ImageFilter, UnidentifiedImageError
+import numpy as np
+
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from webdriver_manager.chrome import ChromeDriverManager
+
+# Для обхода Cloudflare защиты (openlane.eu)
+try:
+    import undetected_chromedriver as uc
+    UC_AVAILABLE = True
+except ImportError:
+    UC_AVAILABLE = False
+
+import customtkinter as ctk
+from tkinter import filedialog, messagebox
+import tkinter as tk
+
+import onnxruntime as ort
+import regex
+
+
+# ═══════════════════════════════════════════════════════════════
+# COLORS - PYQT5 STYLE
+# ═══════════════════════════════════════════════════════════════
+
+PYQT5_COLORS = {
+    "card_bg": "#FFFFFF",
+    "title": "#1F2937",
+    "title_font": ("Segoe UI", 22, "bold"),
+    "version": "#6B7280",
+    "version_font": ("Segoe UI", 12),
+    "label": "#374151",
+    "label_font": ("Segoe UI", 12),
+    "input_bg": "#FFFFFF",
+    "input_border": "#E5E7EB",
+    "input_focus": "#3B82F6",
+    "input_font": ("Consolas", 13),
+    "btn_activate": "#3B82F6",
+    "btn_activate_hover": "#2563EB",
+    "btn_demo": "#F3F4F6",
+    "btn_demo_hover": "#E5E7EB",
+    "btn_text": "#FFFFFF",
+    "btn_demo_text": "#374151",
+    "footer": "#9CA3AF",
+    "footer_font": ("Segoe UI", 10),
+    "close": "#6B7280",
+    "close_hover": "#EF4444",
+    "success": "#10B981",
+    "error": "#EF4444",
+    "warning": "#F59E0B",
+}
+
+
+# ═══════════════════════════════════════════════════════════════
+# PATHS
+# ═══════════════════════════════════════════════════════════════
+
+def is_frozen() -> bool:
+    return getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS')
+
+def get_bundle_dir() -> Path:
+    if is_frozen():
+        return Path(sys._MEIPASS)
+    return Path(__file__).parent.resolve()
+
+def get_app_data_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", Path.home()))
+    else:
+        base = Path.home() / ".config"
+    app_dir = base / "PhotoGrabberPRO"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    return app_dir
+
+def get_app_dir() -> Path:
+    """Папка, где лежит exe (или .py при запуске из исходников)"""
+    if is_frozen():
+        return Path(sys.executable).parent
+    return Path(__file__).parent.resolve()
+
+BUNDLE_DIR = get_bundle_dir()
+APP_DIR = get_app_dir()
+APP_DATA_DIR = get_app_data_dir()
+
+def find_resource(name: str) -> Path:
+    """Ищет файл сначала РЯДОМ С EXE, потом внутри сборки.
+    Это позволяет менять fon.webp/иконку без пересборки exe."""
+    for base in (APP_DIR, BUNDLE_DIR):
+        p = base / name
+        if p.exists():
+            return p
+    return BUNDLE_DIR / name
+
+# ФИКС СБОРКИ EXE: раньше models искались только внутри exe (_MEIPASS),
+# куда они не были упакованы -> в собранной программе AI не работал.
+# Теперь папка models просто лежит РЯДОМ с exe.
+MODELS_DIR = next((p for p in (APP_DIR / "models", BUNDLE_DIR / "models") if p.exists()),
+                  APP_DIR / "models")
+CONFIG_FILE = APP_DATA_DIR / "config.json"
+LOG_FILE = APP_DATA_DIR / "debug.log"
+ICON_NAME = "icon_luxury_car.ico"
+
+
+# ═══════════════════════════════════════════════════════════════
+# WINDOWS TASKBAR & ICON
+# ═══════════════════════════════════════════════════════════════
+
+def setup_windows_taskbar():
+    """Настройка AppUserModelID для панели задач Windows"""
+    if sys.platform != "win32":
+        return
+    try:
+        app_id = "PhotoGrabber.PRO.AI"
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except:
+        pass
+
+setup_windows_taskbar()
+
+
+def set_taskbar_icon(window, icon_path: str) -> bool:
+    """Устанавливает иконку для панели задач Windows через WinAPI"""
+    if sys.platform != "win32":
+        return False
+    if not os.path.exists(icon_path):
+        return False
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        hicon_big = ctypes.windll.user32.LoadImageW(None, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        hicon_small = ctypes.windll.user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        if hicon_big:
+            ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+        if hicon_small:
+            ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+        return bool(hicon_big or hicon_small)
+    except:
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════
+# CONSTANTS
+# ═══════════════════════════════════════════════════════════════
+
+VERSION = "4.1.0"
+APP_NAME = "Photo Grabber PRO AI"
+
+# ═══ РЕДАКЦИЯ ═══
+# "pro"  = при запуске окно с лицензионным ключом (KeyAuth) + демо-режим
+# "free" = программа открывается СРАЗУ в полном режиме (версия для своих менеджеров)
+# Файл _edition.py создаёт конвейер сборки; без него (запуск из исходников) — "pro".
+try:
+    from _edition import EDITION
+except Exception:
+    EDITION = "pro"
+AUTH_ENABLED = EDITION != "free"
+
+# ═══ ОБНОВЛЕНИЯ С GITHUB ═══
+GITHUB_REPO = "alegawhats-del/PhotoGrabber"
+VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
+RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+# installed.flag кладёт установщик: по нему программа понимает, что она установлена
+# и может обновить себя сама. Копия без флага просто открывает страницу релиза.
+INSTALLED = (APP_DIR / "installed.flag").exists()
+
+# ═══ ПРЕМИАЛЬНАЯ ПАЛИТРА (графит + золото) ═══
+PALETTE = {
+    "bg":            "#0B0D12",   # фон окна
+    "sidebar":       "#12151C",   # боковая панель
+    "card":          "#171B24",   # карточки
+    "card_inner":    "#1E2330",   # вложенные поля
+    "border":        "#262C3A",
+    "gold":          "#D4AF37",   # главный акцент
+    "gold_hover":    "#C19F2E",
+    "gold_dim":      "#8A7223",
+    "text":          "#F2F4F8",
+    "text_dim":      "#8B93A7",
+    "success":       "#2FBF71",
+    "success_hover": "#27A863",
+    "danger":        "#E5484D",
+    "danger_hover":  "#CB3A3F",
+    "info":          "#4C8DFF",
+    "log_bg":        "#0E1117",
+    "log_text":      "#C9D1E1",
+}
+
+# Домены CDN с фотографиями объявлений — для каждого сайта скачиваем ТОЛЬКО с них,
+# чтобы не тянуть логотипы, баннеры и фото "похожих объявлений" с чужих CDN
+SITE_IMAGE_CDN = {
+    "autoscout24": ["pictures.autoscout24", "autoscout24.net"],
+    "otomoto":     ["apollo.olxcdn.com", "otomotopl", "statics.otomoto"],
+    "mobile_de":   ["images.mobile.de", "classistatic.de"],
+    "autoplius":   ["autoplius-img", "autoplius.lt"],
+    "openlane":    ["images.openlane.eu"],
+}
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+DEFAULT_SCROLLS = 10
+DEFAULT_PAUSE = 1.2
+PHOTO_BASE_DIR = Path.home() / "Pictures" / "PhotoGrabber"
+MIN_ASPECT_RATIO = 0.5
+MAX_ASPECT_RATIO = 3.0
+REQUEST_TIMEOUT = 30
+
+COLORS = {
+    "primary": "#2563EB",
+    "success": "#10B981",
+    "warning": "#F59E0B",
+    "danger": "#EF4444",
+}
+
+# Поддерживаемые сайты
+SUPPORTED_SITES = {
+    "autoscout24": ["autoscout24.ru", "autoscout24.com", "autoscout24.de", "autoscout24.pl"],
+    "otomoto": ["otomoto.pl"],
+    "mobile_de": ["mobile.de"],
+    "autoplius": ["autoplius.lt", "m.autoplius.lt"],
+    "openlane": ["openlane.eu", "www.openlane.eu"],
+}
+
+
+# ═══════════════════════════════════════════════════════════════
+# LOGGER
+# ═══════════════════════════════════════════════════════════════
+
+def setup_logger():
+    log = logging.getLogger("PhotoGrabber")
+    log.setLevel(logging.DEBUG)
+    ch = logging.StreamHandler()
+    ch.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    log.addHandler(ch)
+    try:
+        fh = logging.FileHandler(LOG_FILE, encoding='utf-8', mode='w')
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        log.addHandler(fh)
+    except:
+        pass
+    return log
+
+logger = setup_logger()
+logger.info("=" * 60)
+logger.info(f"Photo Grabber PRO v{VERSION}")
+logger.info(f"Frozen: {is_frozen()}, Bundle: {BUNDLE_DIR}")
+logger.info(f"Models: {MODELS_DIR}, Exists: {MODELS_DIR.exists()}")
+logger.info("=" * 60)
+
+
+# ═══════════════════════════════════════════════════════════════
+# KEYAUTH
+# ═══════════════════════════════════════════════════════════════
+
+import hashlib as keyauth_hashlib
+
+def getchecksum():
+    """Получение хеша файла для проверки целостности"""
+    try:
+        path = os.path.dirname(os.path.realpath(__file__))
+        if is_frozen():
+            path = sys._MEIPASS
+        
+        md5_hash = keyauth_hashlib.md5()
+        file_path = sys.executable if is_frozen() else __file__
+        
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                md5_hash.update(chunk)
+        
+        return md5_hash.hexdigest()
+    except:
+        return "unknown"
+
+
+class api:
+    name = ownerid = secret = version = hash_to_check = ""
+
+    def __init__(self, name, ownerid, version, hash_to_check):
+        self.name = name
+        self.ownerid = ownerid
+        self.version = version
+        self.hash_to_check = hash_to_check
+        # ФИКС: раньше init() выполнялся синхронно при старте программы и при
+        # медленном интернете замораживал запуск до 30 секунд. Теперь — в фоне.
+        # Если авторизация выключена — в интернет вообще не ходим.
+        if AUTH_ENABLED:
+            Thread(target=self.init, daemon=True, name="KeyAuth-Init").start()
+
+    sessionid = enckey = ""
+    initialized = False
+
+    def init(self):
+        try:
+            init_iv = str(uuid.uuid4())[:8]
+            
+            post_data = {
+                "type": "init",
+                "ver": self.version,
+                "hash": self.hash_to_check,
+                "name": self.name,
+                "ownerid": self.ownerid
+            }
+
+            response = self.__do_request(post_data)
+            
+            if response == "KeyAuth_Invalid":
+                logger.error("KeyAuth: Invalid Application")
+                self.initialized = False
+                return
+                
+            try:
+                json_response = json.loads(response)
+            except:
+                logger.error("KeyAuth: Invalid response")
+                self.initialized = False
+                return
+
+            if json_response.get("success"):
+                self.sessionid = json_response.get("sessionid", "")
+                self.initialized = True
+                logger.info("KeyAuth: Initialized successfully")
+            else:
+                self.initialized = False
+                logger.warning(f"KeyAuth: {json_response.get('message', 'Init failed')}")
+                
+        except Exception as e:
+            logger.error(f"KeyAuth init error: {e}")
+            self.initialized = False
+
+    def license(self, key):
+        """Проверка лицензионного ключа"""
+        if not self.initialized:
+            return False, "Сервис не инициализирован"
+            
+        try:
+            hwid = self.__get_hwid()
+            
+            post_data = {
+                "type": "license",
+                "key": key,
+                "hwid": hwid,
+                "sessionid": self.sessionid,
+                "name": self.name,
+                "ownerid": self.ownerid
+            }
+
+            response = self.__do_request(post_data)
+            
+            try:
+                json_response = json.loads(response)
+            except:
+                return False, "Ошибка сервера"
+
+            if json_response.get("success"):
+                logger.info("KeyAuth: License valid")
+                return True, "Лицензия активирована!"
+            else:
+                message = json_response.get("message", "Неверный ключ")
+                logger.warning(f"KeyAuth: {message}")
+                return False, message
+                
+        except Exception as e:
+            logger.error(f"KeyAuth license error: {e}")
+            return False, str(e)
+
+    def __get_hwid(self):
+        """Получение уникального ID оборудования"""
+        try:
+            if sys.platform == "win32":
+                import subprocess
+                result = subprocess.check_output(
+                    'wmic csproduct get uuid', 
+                    shell=True, 
+                    stderr=subprocess.DEVNULL
+                ).decode().split('\n')[1].strip()
+                return result
+            else:
+                import uuid as uuid_module
+                return str(uuid_module.getnode())
+        except:
+            import uuid as uuid_module
+            return str(uuid_module.uuid4())
+
+    def __do_request(self, post_data):
+        """Отправка запроса к KeyAuth API"""
+        try:
+            response = requests.post(
+                "https://keyauth.win/api/1.2/",
+                data=post_data,
+                timeout=30
+            )
+            return response.text
+        except Exception as e:
+            logger.error(f"KeyAuth request error: {e}")
+            return ""
+
+
+import uuid
+
+# Инициализация KeyAuth
+keyauthapp = api(
+    name="Eagles",
+    ownerid="IJoPRCSjQ0",
+    version="1.0",
+    hash_to_check=getchecksum()
+)
+
+# Глобальная переменная режима
+LICENSE_MODE = "none"  # "licensed", "demo", "none"
+
+
+# ═══════════════════════════════════════════════════════════════
+# TOKENIZER
+# ═══════════════════════════════════════════════════════════════
+
+class SimpleTokenizer:
+    def __init__(self, vocab_path: Path, merges_path: Path):
+        with open(vocab_path, 'r', encoding='utf-8') as f:
+            self.encoder = json.load(f)
+        self.decoder = {v: k for k, v in self.encoder.items()}
+        
+        with open(merges_path, 'r', encoding='utf-8') as f:
+            lines = f.read().split('\n')
+            start = 1 if lines and lines[0].startswith('#') else 0
+            merges = [tuple(l.split()) for l in lines[start:] if len(l.split()) == 2]
+        
+        self.bpe_ranks = {m: i for i, m in enumerate(merges)}
+        self.cache = {}
+        self.sot_token = 49406
+        self.eot_token = 49407
+        self.context_length = 77
+        self.pat = regex.compile(
+            r"""'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+""",
+            regex.IGNORECASE
+        )
+    
+    def bpe(self, token: str) -> str:
+        if token in self.cache:
+            return self.cache[token]
+        word = tuple(token[:-1]) + (token[-1] + '</w>',)
+        pairs = set(zip(word[:-1], word[1:]))
+        if not pairs:
+            return token + '</w>'
+        while True:
+            bigram = min(pairs, key=lambda p: self.bpe_ranks.get(p, float('inf')))
+            if bigram not in self.bpe_ranks:
+                break
+            first, second = bigram
+            new_word = []
+            i = 0
+            while i < len(word):
+                try:
+                    j = word.index(first, i)
+                    new_word.extend(word[i:j])
+                    i = j
+                except ValueError:
+                    new_word.extend(word[i:])
+                    break
+                if word[i] == first and i < len(word) - 1 and word[i + 1] == second:
+                    new_word.append(first + second)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            word = tuple(new_word)
+            if len(word) == 1:
+                break
+            pairs = set(zip(word[:-1], word[1:]))
+        result = ' '.join(word)
+        self.cache[token] = result
+        return result
+    
+    def encode(self, text: str) -> List[int]:
+        tokens = []
+        for match in self.pat.findall(text.lower().strip()):
+            for t in self.bpe(match).split(' '):
+                if t in self.encoder:
+                    tokens.append(self.encoder[t])
+        return tokens
+    
+    def tokenize(self, texts: List[str]) -> np.ndarray:
+        result = np.zeros((len(texts), self.context_length), dtype=np.int64)
+        for i, text in enumerate(texts):
+            tokens = [self.sot_token] + self.encode(text)[:75] + [self.eot_token]
+            result[i, :len(tokens)] = tokens
+        return result
+
+
+# ═══════════════════════════════════════════════════════════════
+# CLIP MODEL
+# ═══════════════════════════════════════════════════════════════
+
+class CLIPModelONNX:
+    CAR_PROMPTS = {
+        "exterior": [
+            "a photograph of a car exterior",
+            "a photo of a vehicle from outside",
+            "car parked on the street",
+            "front view of a car",
+            "side view of a car",
+            "rear view of a car",
+        ],
+        "interior": [
+            "a photograph of a car interior",
+            "car dashboard and steering wheel",
+            "inside of a vehicle with seats",
+            "car cabin interior view",
+            "driver seat and dashboard",
+        ],
+        "not_car": [
+            "a photograph without any car",
+            "random photograph of nature",
+            "picture of people without cars",
+        ]
+    }
+    
+    def __init__(self):
+        self.models_dir = MODELS_DIR
+        self.visual_session = None
+        self.text_session = None
+        self.tokenizer = None
+        self._loaded = False
+        self._lock = Lock()
+        self._text_embeddings = {}
+        self._load_error = None
+        self._vis_in = None
+        self._vis_out = None
+        self._txt_in = None
+        self._txt_out = None
+    
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+    
+    @property
+    def load_error(self) -> Optional[str]:
+        return self._load_error
+    
+    def check_files(self) -> Tuple[bool, List[str]]:
+        """ОБЛЕГЧЁННАЯ СХЕМА: нужны только визуальная модель и файл эмбеддингов.
+        Текстовая модель (243 МБ) и словари больше не требуются — текстовые
+        эмбеддинги посчитаны заранее и лежат в text_embeddings.npz (7 КБ)."""
+        missing = []
+        if not self._visual_path():
+            missing.append("clip_visual_int8.onnx (или clip_visual.onnx)")
+        if not (self.models_dir / "text_embeddings.npz").exists():
+            # запасной путь: старая схема с текстовой моделью
+            legacy = ["clip_text.onnx", "vocab.json", "merges.txt"]
+            if any(not (self.models_dir / f).exists() for f in legacy):
+                missing.append("text_embeddings.npz")
+        return len(missing) == 0, missing
+    
+    def _visual_path(self) -> Optional[Path]:
+        """Сначала лёгкая INT8-модель (84 МБ), потом обычная (336 МБ)"""
+        for name in ("clip_visual_int8.onnx", "clip_visual.onnx"):
+            p = self.models_dir / name
+            if p.exists():
+                return p
+        return None
+    
+    def get_models_info(self) -> str:
+        lines = [f"📁 Models: {self.models_dir}", f"   Exists: {self.models_dir.exists()}"]
+        if self.models_dir.exists():
+            for f in sorted(self.models_dir.iterdir()):
+                if f.is_file():
+                    lines.append(f"   ✓ {f.name}: {f.stat().st_size/1024/1024:.2f} MB")
+        return "\n".join(lines)
+    
+    def load(self) -> bool:
+        with self._lock:
+            if self._loaded:
+                return True
+            self._load_error = None
+            try:
+                if not self.models_dir.exists():
+                    self._load_error = f"Папка не найдена: {self.models_dir}"
+                    return False
+                
+                ok, missing = self.check_files()
+                if not ok:
+                    self._load_error = f"Нет файлов: {', '.join(missing)}"
+                    return False
+                
+                opts = ort.SessionOptions()
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                opts.intra_op_num_threads = 4
+                
+                providers = ['CPUExecutionProvider']
+                if 'CUDAExecutionProvider' in ort.get_available_providers():
+                    providers = ['CUDAExecutionProvider'] + providers
+                
+                vis_path = self._visual_path()
+                logger.info(f"📥 Loading Visual model: {vis_path.name}")
+                self.visual_session = ort.InferenceSession(
+                    str(vis_path), opts, providers=providers
+                )
+                self._vis_in = self.visual_session.get_inputs()[0].name
+                self._vis_out = self.visual_session.get_outputs()[0].name
+                
+                # Текстовые эмбеддинги: готовый файл (мгновенно) вместо
+                # загрузки 243-мегабайтной текстовой модели
+                npz_path = self.models_dir / "text_embeddings.npz"
+                if npz_path.exists():
+                    logger.info("📥 Loading precomputed text embeddings...")
+                    data = np.load(str(npz_path))
+                    self._text_embeddings = {k: data[k].astype(np.float32) for k in data.files}
+                else:
+                    logger.info("📥 Legacy mode: loading text model + tokenizer...")
+                    self.text_session = ort.InferenceSession(
+                        str(self.models_dir / "clip_text.onnx"), opts, providers=providers
+                    )
+                    self._txt_in = self.text_session.get_inputs()[0].name
+                    self._txt_out = self.text_session.get_outputs()[0].name
+                    self.tokenizer = SimpleTokenizer(
+                        self.models_dir / "vocab.json",
+                        self.models_dir / "merges.txt"
+                    )
+                    self._precompute()
+                
+                self._loaded = True
+                logger.info("✅ CLIP loaded!")
+                return True
+            except Exception as e:
+                self._load_error = str(e)
+                logger.error(f"❌ {e}")
+                traceback.print_exc()
+                return False
+    
+    def _precompute(self):
+        for cat, prompts in self.CAR_PROMPTS.items():
+            if not prompts:
+                continue
+            tokens = self.tokenizer.tokenize(prompts)
+            if 'int32' in self.text_session.get_inputs()[0].type:
+                tokens = tokens.astype(np.int32)
+            emb = self.text_session.run([self._txt_out], {self._txt_in: tokens})[0]
+            emb = emb / (np.linalg.norm(emb, axis=-1, keepdims=True) + 1e-8)
+            self._text_embeddings[cat] = emb.mean(axis=0).flatten()
+    
+    def _preprocess(self, image: Image.Image) -> np.ndarray:
+        image = image.convert("RGB").resize((224, 224), Image.LANCZOS)
+        arr = np.array(image).astype(np.float32) / 255.0
+        mean = np.array([0.48145466, 0.4578275, 0.40821073])
+        std = np.array([0.26862954, 0.26130258, 0.27577711])
+        arr = (arr - mean) / std
+        return np.expand_dims(arr.transpose(2, 0, 1), 0).astype(np.float32)
+    
+    def classify(self, image: Image.Image) -> Tuple[str, Dict[str, float]]:
+        if not self._loaded:
+            return "unknown", {}
+        try:
+            emb = self.visual_session.run([self._vis_out], {self._vis_in: self._preprocess(image)})[0]
+            emb = emb.flatten()
+            emb = emb / (np.linalg.norm(emb) + 1e-8)
+            scores = {cat: float(np.dot(emb, te)) for cat, te in self._text_embeddings.items()}
+            exp_s = {k: np.exp(v * 100) for k, v in scores.items()}
+            total = sum(exp_s.values())
+            probs = {k: v / total for k, v in exp_s.items()}
+            return max(probs, key=probs.get), probs
+        except Exception as e:
+            logger.warning(f"Classify error: {e}")
+            return "unknown", {}
+    
+    def is_car_photo(self, image: Image.Image, target: str = "any", 
+                     threshold: float = 0.5) -> Tuple[bool, str, float]:
+        cat, probs = self.classify(image)
+        if target == "any":
+            conf = probs.get("exterior", 0) + probs.get("interior", 0)
+            return conf > threshold, cat, conf
+        elif target == "exterior":
+            conf = probs.get("exterior", 0)
+            return conf > threshold, cat, conf
+        elif target == "interior":
+            conf = probs.get("interior", 0)
+            return conf > threshold, cat, conf
+        else:
+            conf = 1 - probs.get("not_car", 0)
+            return cat != "not_car", cat, conf
+
+clip_model = CLIPModelONNX()
+
+
+# ═══════════════════════════════════════════════════════════════
+# CACHE
+# ═══════════════════════════════════════════════════════════════
+
+class LRUCache:
+    def __init__(self, max_mb: int = 512):
+        self.max_bytes = max_mb * 1024 * 1024
+        self.size = 0
+        self.cache: OrderedDict = OrderedDict()
+        self.lock = Lock()
+    
+    def get(self, key: str) -> Optional[bytes]:
+        with self.lock:
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key]
+        return None
+    
+    def put(self, key: str, data: bytes):
+        sz = len(data)
+        if sz > self.max_bytes * 0.5:
+            return
+        with self.lock:
+            while self.size + sz > self.max_bytes and self.cache:
+                _, old = self.cache.popitem(last=False)
+                self.size -= len(old)
+            self.cache[key] = data
+            self.size += sz
+    
+    def clear(self):
+        with self.lock:
+            self.cache.clear()
+            self.size = 0
+        gc.collect()
+
+
+# ═══════════════════════════════════════════════════════════════
+# CONFIG
+# ═══════════════════════════════════════════════════════════════
+
+@dataclass
+class AppConfig:
+    save_folder: str = str(PHOTO_BASE_DIR)
+    headless: bool = True
+    skip_validation: bool = False
+    use_ai_filter: bool = True
+    ai_filter_type: str = "any"
+    ai_threshold: float = 0.7
+    scrolls: int = DEFAULT_SCROLLS
+    pause: float = DEFAULT_PAUSE
+    proxy: str = ""
+    theme: str = "system"
+    sound_notification: bool = True
+    auto_open_folder: bool = True
+    folder_confirmed: bool = False
+    auto_update: bool = True
+    skipped_version: str = ""
+    cache_size_mb: int = 512
+    prefetch_count: int = 15
+    download_workers: int = 8
+    process_workers: int = 2
+    
+    def save(self):
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self._to_dict(), f, indent=2, ensure_ascii=False)
+        except:
+            pass
+    
+    def _to_dict(self) -> dict:
+        return {
+            "save_folder": self.save_folder,
+            "headless": self.headless,
+            "skip_validation": self.skip_validation,
+            "use_ai_filter": self.use_ai_filter,
+            "ai_filter_type": self.ai_filter_type,
+            "ai_threshold": self.ai_threshold,
+            "scrolls": self.scrolls,
+            "pause": self.pause,
+            "proxy": self.proxy,
+            "theme": self.theme,
+            "sound_notification": self.sound_notification,
+            "auto_open_folder": self.auto_open_folder,
+            "folder_confirmed": self.folder_confirmed,
+            "auto_update": self.auto_update,
+            "skipped_version": self.skipped_version,
+            "cache_size_mb": self.cache_size_mb,
+            "prefetch_count": self.prefetch_count,
+            "download_workers": self.download_workers,
+            "process_workers": self.process_workers,
+        }
+    
+    @classmethod
+    def load(cls) -> "AppConfig":
+        try:
+            if CONFIG_FILE.exists():
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                valid = {
+                    "save_folder", "headless", "skip_validation", "use_ai_filter",
+                    "ai_filter_type", "ai_threshold", "scrolls", "pause", "proxy",
+                    "theme", "sound_notification", "auto_open_folder", "folder_confirmed",
+                    "auto_update", "skipped_version", "cache_size_mb", "prefetch_count",
+                    "download_workers", "process_workers"
+                }
+                return cls(**{k: v for k, v in data.items() if k in valid})
+        except:
+            pass
+        return cls()
+
+
+# ═══════════════════════════════════════════════════════════════
+# THREAD-SAFE STATS
+# ═══════════════════════════════════════════════════════════════
+
+class DownloadStats:
+    """Thread-safe статистика загрузок"""
+    
+    def __init__(self):
+        self._lock = Lock()
+        self._total_found = 0
+        self._duplicates = 0
+        self._filtered_size = 0
+        self._filtered_ai = 0
+        self._saved = 0
+        self._errors = 0
+        self._start_time = 0.0
+        self._exterior_count = 0
+        self._interior_count = 0
+    
+    @property
+    def total_found(self) -> int:
+        with self._lock:
+            return self._total_found
+    
+    @total_found.setter
+    def total_found(self, value: int):
+        with self._lock:
+            self._total_found = value
+    
+    @property
+    def duplicates(self) -> int:
+        with self._lock:
+            return self._duplicates
+    
+    @property
+    def filtered_size(self) -> int:
+        with self._lock:
+            return self._filtered_size
+    
+    @property
+    def filtered_ai(self) -> int:
+        with self._lock:
+            return self._filtered_ai
+    
+    @property
+    def saved(self) -> int:
+        with self._lock:
+            return self._saved
+    
+    @property
+    def errors(self) -> int:
+        with self._lock:
+            return self._errors
+    
+    @property
+    def start_time(self) -> float:
+        with self._lock:
+            return self._start_time
+    
+    @start_time.setter
+    def start_time(self, value: float):
+        with self._lock:
+            self._start_time = value
+    
+    @property
+    def exterior_count(self) -> int:
+        with self._lock:
+            return self._exterior_count
+    
+    @property
+    def interior_count(self) -> int:
+        with self._lock:
+            return self._interior_count
+    
+    @property
+    def elapsed(self) -> str:
+        with self._lock:
+            if self._start_time == 0:
+                return "0:00"
+            s = int(time.time() - self._start_time)
+            return f"{s // 60}:{s % 60:02d}"
+    
+    def inc_duplicates(self):
+        with self._lock:
+            self._duplicates += 1
+    
+    def inc_filtered_size(self):
+        with self._lock:
+            self._filtered_size += 1
+    
+    def inc_filtered_ai(self):
+        with self._lock:
+            self._filtered_ai += 1
+    
+    def inc_saved(self):
+        with self._lock:
+            self._saved += 1
+            return self._saved
+    
+    def inc_errors(self):
+        with self._lock:
+            self._errors += 1
+    
+    def inc_exterior(self):
+        with self._lock:
+            self._exterior_count += 1
+    
+    def inc_interior(self):
+        with self._lock:
+            self._interior_count += 1
+    
+    def reset(self):
+        with self._lock:
+            self._total_found = 0
+            self._duplicates = 0
+            self._filtered_size = 0
+            self._filtered_ai = 0
+            self._saved = 0
+            self._errors = 0
+            self._start_time = 0.0
+            self._exterior_count = 0
+            self._interior_count = 0
+    
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "total_found": self._total_found,
+                "duplicates": self._duplicates,
+                "filtered_size": self._filtered_size,
+                "filtered_ai": self._filtered_ai,
+                "saved": self._saved,
+                "errors": self._errors,
+                "exterior_count": self._exterior_count,
+                "interior_count": self._interior_count,
+                "elapsed": f"{int(time.time() - self._start_time) // 60}:{int(time.time() - self._start_time) % 60:02d}" if self._start_time else "0:00"
+            }
+
+
+# ═══════════════════════════════════════════════════════════════
+# UTILS
+# ═══════════════════════════════════════════════════════════════
+
+_DCT32 = None
+
+def phash64(img: Image.Image) -> int:
+    """Перцептивный хеш 64 бита (DCT 32x32, как в imagehash.phash), только на numpy —
+    без scipy и PyWavelets, которые добавляли к установщику десятки мегабайт."""
+    global _DCT32
+    if _DCT32 is None:
+        k = np.arange(32)
+        _DCT32 = np.cos(np.pi * (2 * k[None, :] + 1) * k[:, None] / 64.0)
+    a = np.asarray(img.convert("L").resize((32, 32), Image.LANCZOS), dtype=np.float64)
+    low = (_DCT32 @ a @ _DCT32.T)[:8, :8]
+    bits = (low > np.median(low)).flatten()
+    return int("".join("1" if b else "0" for b in bits), 2)
+
+
+def safe_slug(name: str, maxlen=80) -> str:
+    if not name:
+        return "site"
+    name = re.sub(r'[\/:*?"<>|]+', "", name).strip()
+    name = re.sub(r"\s+", "_", name)
+    return (name[:maxlen].strip("_") or "site")
+
+
+def validate_image(content: bytes, min_w=300, min_h=200):
+    try:
+        img = Image.open(BytesIO(content))
+        img.verify()
+        img = Image.open(BytesIO(content))
+        w, h = img.size
+        if w < min_w or h < min_h:
+            return False, f"Small: {w}x{h}"
+        ar = w / h if h else 0
+        if ar < MIN_ASPECT_RATIO or ar > MAX_ASPECT_RATIO:
+            return False, f"Ratio: {ar:.2f}"
+        return True, "OK"
+    except:
+        return False, "Format error"
+
+
+def normalize_url(url: str, base: str = "") -> str:
+    if not url or url.startswith("data:") or "blob:" in url:
+        return ""
+    url = url.strip()
+    
+    # Проверка на пустые или слишком короткие URL
+    if len(url) < 10:
+        return ""
+    
+    if url.startswith("///"):
+        url = "https://" + url.lstrip("/")
+    elif url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("/") and base:
+        url = urljoin(base, url)
+    
+    # Проверка что это валидный URL
+    if not url.startswith("http"):
+        return ""
+    
+    try:
+        parsed = urlparse(url)
+        if not parsed.netloc or not parsed.scheme:
+            return ""
+        
+        scheme = parsed.scheme
+        domain = parsed.netloc.lower()
+        
+        # Специальная обработка для classistatic.de (CDN Mobile.de)
+        if "classistatic.de" in domain:
+            # ВАЖНО: Сохраняем query параметры для classistatic.de!
+            query = parsed.query
+            # Меняем rule на максимальный размер
+            if "rule=mo-" in query:
+                query = re.sub(r'rule=mo-\d+', 'rule=mo-1600', query)
+            clean = urlunparse((scheme, parsed.netloc, parsed.path, "", query, ""))
+            return clean
+        
+        # Специальная обработка для Autoplius CDN
+        if "autoplius-img.dgn.lt" in domain or "autoplius.lt" in domain:
+            # Для Autoplius просто возвращаем чистый URL без query
+            clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
+            # Конвертируем миниатюры в полноразмерные (ann_4_ -> ann_3_)
+            if "/ann_4_" in clean:
+                clean = clean.replace("/ann_4_", "/ann_3_")
+            elif "/ann_5_" in clean:
+                clean = clean.replace("/ann_5_", "/ann_3_")
+            return clean
+        
+        # Специальная обработка для Openlane CDN
+        if "images.openlane.eu" in domain or "openlane.eu" in domain:
+            # Для Openlane просто возвращаем чистый URL без query
+            clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
+            return clean
+        
+        # Otomoto / OLX CDN: ...files/xxxx;s=320x240 -> убираем ;s=WxH,
+        # получаем оригинал И схлопываем все размерные варианты одного фото в один URL
+        if "apollo.olxcdn.com" in domain or "olxcdn" in domain:
+            clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
+            clean = re.sub(r';s=\d+x\d+', '', clean)
+            return clean
+        
+        # Для других сайтов
+        clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
+        
+        if "mobile.de" in domain:
+            clean = re.sub(r'/\d+x\d+/', '/1600x1200/', clean)
+            clean = re.sub(r'_\d+x\d+\.', '_1600x1200.', clean)
+        elif "autoscout24" in domain:
+            # Новый CDN: .../listing-images/xxx.jpg/250x188.webp -> убираем трансформ-суффикс,
+            # остаётся оригинальный .jpg (схлопывает все превью одного фото в один URL)
+            clean = re.sub(r'(\.(?:jpe?g|png|webp))/\d+x\d+(?:\.(?:webp|jpe?g|png|avif))?$', r'\1', clean, flags=re.I)
+            clean = re.sub(r'/\d+x\d+/', '/1920x1080/', clean)
+        
+        return clean
+    except:
+        return ""
+
+
+def is_service_image(src: str) -> bool:
+    if not src:
+        return True
+    src = src.lower()
+    block = ["icon", "logo", "favicon", "badge", "placeholder", "avatar",
+             "loading", "spinner", "cursor", ".svg", ".gif", "pixel", "button",
+             "tracking", "analytics", "ad.", "ads.", "banner",
+             # доп. мусор: карты, флаги, спрайты, соцсети, аватары дилеров, платёжки
+             "sprite", "flag", "payment", "captcha", "maps.google", "gravatar",
+             "doubleclick", "facebook.com", "fbcdn", "twitter", "linkedin",
+             "dealer-", "seller-", "emblem", "watermark-", "/static/img/ui",
+             "cookie", "consent", "newsletter", "promo-", "widget"]
+    return any(b in src for b in block)
+
+
+def detect_site(url: str) -> str:
+    """Определяет сайт по URL"""
+    domain = urlparse(url).netloc.lower()
+    for site_name, domains in SUPPORTED_SITES.items():
+        for d in domains:
+            if d in domain:
+                return site_name
+    return "unknown"
+
+
+def get_folder_name_from_title(title: str, save_root: str) -> str:
+    """Создаёт путь папки из названия объявления"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    safe_title = safe_slug(title or "auto", maxlen=60)
+    return str(Path(save_root) / today / safe_title)
+
+
+def get_folder_name(url: str, save_root: str, title: str = None) -> str:
+    """Получает имя папки для сохранения"""
+    try:
+        if title:
+            return get_folder_name_from_title(title, save_root)
+        
+        parsed = urlparse(url)
+        today = datetime.now().strftime("%Y-%m-%d")
+        
+        # Пробуем получить заголовок из страницы
+        fetch_title = None
+        try:
+            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=8)
+            if r.ok:
+                m = re.search(r"<title>(.*?)</title>", r.text, re.I | re.S)
+                if m:
+                    fetch_title = safe_slug(m.group(1))
+        except:
+            pass
+        
+        fetch_title = fetch_title or f"site_{parsed.netloc}"
+        return str(Path(save_root) / today / fetch_title)
+    except:
+        return str(Path(save_root) / datetime.now().strftime("%Y-%m-%d") / "unknown")
+
+
+def open_folder(path: str):
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.run(["open", path])
+        else:
+            subprocess.run(["xdg-open", path])
+    except:
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════
+# SELENIUM
+# ═══════════════════════════════════════════════════════════════
+
+_driver_path = None
+_driver_lock = Lock()
+
+def get_driver_path() -> str:
+    global _driver_path
+    with _driver_lock:
+        if _driver_path is None:
+            _driver_path = ChromeDriverManager().install()
+        return _driver_path
+
+
+def create_driver(headless=True, proxy=None):
+    opts = Options()
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_argument("--disable-infobars")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--window-size=1920,1080")
+    opts.add_argument(f"user-agent={USER_AGENT}")
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    # Отключаем уведомления
+    opts.add_argument("--disable-notifications")
+    prefs = {"profile.default_content_setting_values.notifications": 2}
+    opts.add_experimental_option("prefs", prefs)
+    
+    if headless:
+        opts.add_argument("--headless=new")
+    if proxy:
+        opts.add_argument(f"--proxy-server={proxy}")
+    svc = Service(get_driver_path())
+    drv = webdriver.Chrome(service=svc, options=opts)
+    drv.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+    })
+    return drv
+
+
+def create_driver_undetected(headless=True, proxy=None):
+    """Создаёт драйвер с обходом Cloudflare (для openlane.eu и др.)"""
+    if not UC_AVAILABLE:
+        logging.warning("undetected-chromedriver не установлен, используем обычный драйвер")
+        return create_driver(headless, proxy)
+    
+    try:
+        options = uc.ChromeOptions()
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--window-size=1920,1080")
+        options.add_argument("--disable-notifications")
+        
+        if proxy:
+            options.add_argument(f"--proxy-server={proxy}")
+        
+        # undetected-chromedriver автоматически обходит детекцию
+        drv = uc.Chrome(
+            options=options,
+            headless=headless,
+            use_subprocess=True,
+            version_main=None  # Автоопределение версии Chrome
+        )
+        
+        logging.info("✅ Undetected Chrome драйвер создан")
+        return drv
+    except Exception as e:
+        logging.warning(f"Ошибка создания undetected драйвера: {e}, используем обычный")
+        return create_driver(headless, proxy)
+
+
+def close_cookies(driver):
+    """Закрывает баннеры cookies"""
+    try:
+        # Общие селекторы для кнопок согласия
+        selectors = [
+            "button[id*='accept']",
+            "button[id*='cookie']",
+            "button[id*='consent']",
+            "button[class*='accept']",
+            "button[class*='cookie']",
+            "button[class*='consent']",
+            "[data-testid*='accept']",
+            "[data-testid*='cookie']",
+            "#onetrust-accept-btn-handler",
+            ".onetrust-accept-btn-handler",
+        ]
+        
+        for selector in selectors:
+            try:
+                btns = driver.find_elements(By.CSS_SELECTOR, selector)
+                for btn in btns:
+                    if btn.is_displayed():
+                        btn.click()
+                        time.sleep(0.3)
+                        return
+            except:
+                continue
+        
+        # Поиск по тексту
+        for btn in driver.find_elements(By.TAG_NAME, "button"):
+            txt = (btn.text or "").lower()
+            if any(t in txt for t in ['accept', 'agree', 'ok', 'принять', 'zgadzam', 'akceptuj', 'rozumiem', 'accepteren', 'akzeptieren', 'accepter', 'aceptar']) and btn.is_displayed():
+                btn.click()
+                time.sleep(0.3)
+                return
+    except:
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════
+# CAR INFO DATA CLASS
+# ═══════════════════════════════════════════════════════════════
+
+@dataclass
+class CarInfo:
+    """Информация об автомобиле"""
+    url: str = ""
+    site: str = ""
+    title: str = ""
+    price: str = ""
+    overview: Dict[str, str] = None
+    basic_data: Dict[str, str] = None
+    history: Dict[str, str] = None
+    technical: Dict[str, str] = None
+    energy: Dict[str, str] = None
+    equipment: Dict[str, List[str]] = None
+    color: Dict[str, str] = None
+    description: str = ""
+    
+    def __post_init__(self):
+        if self.overview is None:
+            self.overview = {}
+        if self.basic_data is None:
+            self.basic_data = {}
+        if self.history is None:
+            self.history = {}
+        if self.technical is None:
+            self.technical = {}
+        if self.energy is None:
+            self.energy = {}
+        if self.equipment is None:
+            self.equipment = {}
+        if self.color is None:
+            self.color = {}
+            
+            
+# ═══════════════════════════════════════════════════════════════
+# CAR DATA EXTRACTOR - УНИВЕРСАЛЬНЫЙ ДЛЯ AUTOSCOUT24 И OTOMOTO
+# ═══════════════════════════════════════════════════════════════
+
+class CarDataExtractor:
+    """Универсальный извлечение данных об автомобиле"""
+    
+    EXCLUDE_FIELDS = [
+        "продавец", "seller", "частное лицо", "private seller", 
+        "dealer", "дилер", "sprzedawca", "osoba prywatna"
+    ]
+    
+    def __init__(self, driver, url: str):
+        self.driver = driver
+        self.url = url
+        self.site = detect_site(url)
+    
+    def extract(self) -> CarInfo:
+        """Извлекает всю информацию в зависимости от сайта"""
+        info = CarInfo(url=self.url, site=self.site)
+        
+        try:
+            # Закрываем cookies если есть
+            close_cookies(self.driver)
+            time.sleep(0.5)
+            
+            # Разворачиваем скрытые секции
+            self._expand_all_sections()
+            
+            if self.site == "autoscout24":
+                info = self._extract_autoscout24(info)
+            elif self.site == "otomoto":
+                info = self._extract_otomoto(info)
+            elif self.site == "mobile_de":
+                info = self._extract_mobile_de(info)
+            elif self.site == "autoplius":
+                info = self._extract_autoplius(info)
+            elif self.site == "openlane":
+                info = self._extract_openlane(info)
+            else:
+                # Пробуем универсальный способ
+                info.title = self._extract_generic_title()
+                info.price = self._extract_generic_price()
+                
+        except Exception as e:
+            logger.warning(f"Ошибка извлечения данных: {e}")
+        
+        return info
+    
+    def _expand_all_sections(self):
+        """Разворачивает все скрытые секции"""
+        try:
+            buttons = self.driver.find_elements(By.TAG_NAME, "button")
+            for btn in buttons:
+                try:
+                    btn_text = btn.text.lower()
+                    aria_expanded = btn.get_attribute("aria-expanded")
+                    
+                    expand_texts = [
+                        "показать больше", "show more", "pokaż więcej",
+                        "rozwiń", "więcej", "see more"
+                    ]
+                    
+                    if any(t in btn_text for t in expand_texts) and aria_expanded == "false":
+                        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
+                        time.sleep(0.3)
+                        self.driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(0.5)
+                except:
+                    continue
+        except:
+            pass
+    
+    # ═══════════════════════════════════════════════════════════════
+    # AUTOSCOUT24 EXTRACTION
+    # ═══════════════════════════════════════════════════════════════
+    
+    def _extract_autoscout24(self, info: CarInfo) -> CarInfo:
+        """Извлечение данных с AutoScout24"""
+        info.title = self._extract_autoscout_title()
+        info.price = self._extract_autoscout_price()
+        info.overview = self._extract_autoscout_overview()
+        info.basic_data = self._extract_section("basic-details-section", "Основные данные")
+        info.history = self._extract_section("listing-history-section", "История автомобиля")
+        info.technical = self._extract_section("technical-details-section", "Технические данные")
+        info.energy = self._extract_section("environment-details-section", "Энергопотребление")
+        info.equipment = self._extract_autoscout_equipment()
+        info.color = self._extract_section("color-section", "Цвет и обивка")
+        return info
+    
+    def _extract_autoscout_title(self) -> str:
+        """Извлекает заголовок AutoScout24"""
+        try:
+            title_parts = []
+            try:
+                make_model = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='StageTitle_boldClassifiedInfo']"
+                )
+                title_parts.append(make_model.text.strip())
+            except:
+                pass
+            try:
+                version = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='StageTitle_modelVersion']"
+                )
+                title_parts.append(version.text.strip())
+            except:
+                pass
+            if not title_parts:
+                try:
+                    h1 = self.driver.find_element(By.TAG_NAME, "h1")
+                    title_parts.append(h1.text.strip())
+                except:
+                    pass
+            return " ".join(title_parts).strip()
+        except:
+            return ""
+    
+    def _extract_autoscout_price(self) -> str:
+        """Извлекает цену AutoScout24"""
+        try:
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='PriceInfo_price']"
+                )
+                price_text = self.driver.execute_script("""
+                    var elem = arguments[0];
+                    var text = '';
+                    for (var i = 0; i < elem.childNodes.length; i++) {
+                        if (elem.childNodes[i].nodeType === Node.TEXT_NODE) {
+                            text += elem.childNodes[i].textContent;
+                        }
+                    }
+                    return text.trim();
+                """, price_elem)
+                
+                if price_text:
+                    price_text = price_text.replace('\xa0', '').replace(' ', '')
+                    price_text = re.sub(r'([€$£])(\d)', r'\1 \2', price_text)
+                    return price_text
+            except:
+                pass
+            
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='PriceInfo_price']"
+                )
+                price_text = price_elem.text.strip()
+                price_text = price_text.replace('\xa0', '').replace(' ', '')
+                match = re.search(r'([€$£])\s*([\d,.]+)', price_text)
+                if match:
+                    currency = match.group(1)
+                    amount = match.group(2).replace(',', '').replace('.', '')
+                    return f"{currency} {amount}"
+            except:
+                pass
+        except:
+            pass
+        return ""
+    
+    def _extract_autoscout_overview(self) -> Dict[str, str]:
+        """Извлекает краткую информацию AutoScout24"""
+        result = {}
+        try:
+            containers = self.driver.find_elements(
+                By.CSS_SELECTOR, "[class*='VehicleOverview_itemContainer']"
+            )
+            for container in containers:
+                try:
+                    title = container.find_element(
+                        By.CSS_SELECTOR, "[class*='VehicleOverview_itemTitle']"
+                    ).text.strip()
+                    value = container.find_element(
+                        By.CSS_SELECTOR, "[class*='VehicleOverview_itemText']"
+                    ).text.strip().replace('\xa0', ' ')
+                    if not self._should_exclude(title, value):
+                        result[title] = value
+                except:
+                    continue
+        except:
+            pass
+        return result
+    
+    def _extract_section(self, section_id: str, section_name: str) -> Dict[str, str]:
+        """Извлекает данные из секции AutoScout24"""
+        result = {}
+        try:
+            section = None
+            try:
+                section = self.driver.find_element(By.CSS_SELECTOR, f"[data-cy='{section_id}']")
+            except:
+                try:
+                    section = self.driver.find_element(By.ID, section_id)
+                except:
+                    pass
+            if not section:
+                return result
+            dts = section.find_elements(By.TAG_NAME, "dt")
+            dds = section.find_elements(By.TAG_NAME, "dd")
+            for dt, dd in zip(dts, dds):
+                try:
+                    key = dt.text.strip()
+                    value = dd.text.strip().replace('\xa0', ' ')
+                    if key and value and not self._should_exclude(key, value):
+                        result[key] = value
+                except:
+                    continue
+        except:
+            pass
+        return result
+    
+    def _extract_autoscout_equipment(self) -> Dict[str, List[str]]:
+        """Извлекает комплектацию AutoScout24"""
+        result = {}
+        try:
+            section = None
+            try:
+                section = self.driver.find_element(By.CSS_SELECTOR, "[data-cy='equipment-section']")
+            except:
+                try:
+                    section = self.driver.find_element(By.ID, "equipment-section")
+                except:
+                    pass
+            if not section:
+                return result
+            
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", section)
+            time.sleep(0.5)
+            
+            try:
+                expand_btn = section.find_element(By.CSS_SELECTOR, "button[aria-expanded='false']")
+                self.driver.execute_script("arguments[0].click();", expand_btn)
+                time.sleep(0.7)
+            except:
+                pass
+            
+            js_result = self.driver.execute_script("""
+                var result = {};
+                var section = arguments[0];
+                var dts = section.querySelectorAll('dt');
+                var dds = section.querySelectorAll('dd');
+                for (var i = 0; i < dts.length && i < dds.length; i++) {
+                    var category = dts[i].textContent.trim();
+                    var items = [];
+                    var lis = dds[i].querySelectorAll('li');
+                    lis.forEach(function(li) {
+                        var text = li.textContent.trim();
+                        if (text) items.push(text);
+                    });
+                    if (category && items.length > 0) {
+                        result[category] = items;
+                    }
+                }
+                return result;
+            """, section)
+            
+            if js_result:
+                result = js_result
+        except Exception as e:
+            logger.debug(f"Equipment extraction error: {e}")
+        return result
+    
+    # ═══════════════════════════════════════════════════════════════
+    # OTOMOTO EXTRACTION
+    # ═══════════════════════════════════════════════════════════════
+    
+    def _extract_otomoto(self, info: CarInfo) -> CarInfo:
+        """Извлечение данных с Otomoto.pl"""
+        info.title = self._extract_otomoto_title()
+        info.price = self._extract_otomoto_price()
+        info.overview = self._extract_otomoto_params()
+        
+        # Детальная информация (Szczegóły)
+        details = self._extract_otomoto_details()
+        info.basic_data = details
+        
+        info.equipment = self._extract_otomoto_equipment()
+        info.description = self._extract_otomoto_description()
+        return info
+    
+    def _extract_otomoto_title(self) -> str:
+        """Извлекает заголовок Otomoto"""
+        try:
+            # Способ 1: h1 с классом offer-title
+            try:
+                title_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "h1.offer-title, h1[class*='offer-title']"
+                )
+                return title_elem.text.strip()
+            except:
+                pass
+            
+            # Способ 2: h3 с классом offer-title
+            try:
+                title_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "h3.offer-title, h3[class*='offer-title']"
+                )
+                return title_elem.text.strip()
+            except:
+                pass
+            
+            # Способ 3: data-testid
+            try:
+                title_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='ad-title']"
+                )
+                return title_elem.text.strip()
+            except:
+                pass
+            
+            # Способ 4: через JavaScript
+            try:
+                title = self.driver.execute_script("""
+                    var h1 = document.querySelector('h1');
+                    if (h1) return h1.textContent.trim();
+                    var h3 = document.querySelector('h3.offer-title');
+                    if (h3) return h3.textContent.trim();
+                    return '';
+                """)
+                if title:
+                    return title
+            except:
+                pass
+            
+            # Способ 5: первый h1
+            try:
+                h1 = self.driver.find_element(By.TAG_NAME, "h1")
+                return h1.text.strip()
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Otomoto title error: {e}")
+        return ""
+    
+    def _extract_otomoto_price(self) -> str:
+        """Извлекает цену Otomoto"""
+        try:
+            # Способ 1: span с ценой
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "span.offer-price__number, [class*='offer-price__number']"
+                )
+                price = price_elem.text.strip().replace('\xa0', '').replace(' ', '')
+                # Добавляем валюту если нет
+                if price and not any(c in price for c in ['PLN', 'zł', '€', '$']):
+                    price = price + " PLN"
+                return price
+            except:
+                pass
+            
+            # Способ 2: data-testid
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='ad-price']"
+                )
+                price = price_elem.text.strip().replace('\xa0', '').replace(' ', '')
+                return price
+            except:
+                pass
+            
+            # Способ 3: через h3 с ценой
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "h3.offer-price__number"
+                )
+                price = price_elem.text.strip().replace('\xa0', '').replace(' ', '')
+                return price
+            except:
+                pass
+            
+            # Способ 4: JavaScript
+            try:
+                price = self.driver.execute_script("""
+                    var elem = document.querySelector('[class*="offer-price__number"]');
+                    if (elem) return elem.textContent.trim();
+                    elem = document.querySelector('[class*="price"]');
+                    if (elem) return elem.textContent.trim();
+                    return '';
+                """)
+                if price:
+                    price = price.replace('\xa0', '').replace(' ', '')
+                    if not any(c in price for c in ['PLN', 'zł', '€', '$']):
+                        price = price + " PLN"
+                    return price
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Otomoto price error: {e}")
+        return ""
+    
+    def _extract_otomoto_params(self) -> Dict[str, str]:
+        """Извлекает параметры автомобиля Otomoto"""
+        result = {}
+        
+        try:
+            # Способ 1: data-testid="main-details-section" с detail
+            try:
+                main_section = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='main-details-section']"
+                )
+                details = main_section.find_elements(By.CSS_SELECTOR, "[data-testid='detail']")
+                
+                for detail in details:
+                    try:
+                        # Ищем два элемента <p> внутри detail
+                        p_elements = detail.find_elements(By.TAG_NAME, "p")
+                        
+                        if len(p_elements) >= 2:
+                            label = p_elements[0].text.strip()
+                            value = p_elements[1].text.strip().replace('\xa0', ' ')
+                            
+                            if label and value and not self._should_exclude(label, value):
+                                result[label] = value
+                        
+                    except Exception as e:
+                        logger.debug(f"Detail parse error: {e}")
+                        continue
+                
+                if result:
+                    logger.info(f"Otomoto params (main-details): {len(result)}")
+                    
+            except Exception as e:
+                logger.debug(f"Main details section not found: {e}")
+            
+            # Способ 2: Через JavaScript (резервный)
+            if not result:
+                try:
+                    js_result = self.driver.execute_script("""
+                        var result = {};
+                        var section = document.querySelector('[data-testid="main-details-section"]');
+                        
+                        if (section) {
+                            var details = section.querySelectorAll('[data-testid="detail"]');
+                            
+                            details.forEach(function(detail) {
+                                var ps = detail.querySelectorAll('p');
+                                if (ps.length >= 2) {
+                                    var label = ps[0].textContent.trim();
+                                    var value = ps[1].textContent.trim();
+                                    if (label && value) {
+                                        result[label] = value;
+                                    }
+                                }
+                            });
+                        }
+                        
+                        return result;
+                    """)
+                    
+                    if js_result:
+                        for k, v in js_result.items():
+                            if not self._should_exclude(k, v):
+                                result[k] = v.replace('\xa0', ' ')
+                        logger.info(f"Otomoto params (JS): {len(result)}")
+                        
+                except Exception as e:
+                    logger.debug(f"JS extraction failed: {e}")
+            
+            # Способ 3: Дополнительные параметры из других секций (dt/dd)
+            try:
+                sections = self.driver.find_elements(
+                    By.CSS_SELECTOR, "[data-testid*='section'], section, [class*='parameters']"
+                )
+                
+                for section in sections:
+                    try:
+                        dts = section.find_elements(By.TAG_NAME, "dt")
+                        dds = section.find_elements(By.TAG_NAME, "dd")
+                        
+                        for dt, dd in zip(dts, dds):
+                            key = dt.text.strip()
+                            value = dd.text.strip().replace('\xa0', ' ')
+                            
+                            if key and value and key not in result and not self._should_exclude(key, value):
+                                result[key] = value
+                    except:
+                        continue
+                        
+            except:
+                pass
+            
+        except Exception as e:
+            logger.warning(f"Otomoto params error: {e}")
+        
+        return result
+    
+    
+    def _extract_otomoto_details(self) -> Dict[str, str]:
+        """Извлекает детальную информацию Otomoto (секция Szczegóły)"""
+        result = {}
+        
+        try:
+            # Раскрываем все свёрнутые секции
+            try:
+                accordion_buttons = self.driver.find_elements(
+                    By.CSS_SELECTOR, "button[aria-expanded='false']"
+                )
+                for btn in accordion_buttons:
+                    try:
+                        self.driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(0.3)
+                    except:
+                        pass
+            except:
+                pass
+        
+            # Способ 1: Извлекаем из basic_information
+            try:
+                basic_section = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='basic_information']"
+                )
+                items = basic_section.find_elements(
+                    By.CSS_SELECTOR, "[data-testid]"
+                )
+                
+                for item in items:
+                    try:
+                        testid = item.get_attribute("data-testid")
+                        if testid in ['basic_information']:
+                            continue
+                        
+                        ps = item.find_elements(By.TAG_NAME, "p")
+                        if len(ps) >= 2:
+                            label = ps[0].text.strip()
+                            value = ps[1].text.strip().replace('\xa0', ' ')
+                            if label and value and not self._should_exclude(label, value):
+                                result[label] = value
+                    except:
+                        continue
+            except:
+                pass
+            
+            # Способ 2: Извлекаем из всех секций с data-testid
+            try:
+                all_details = self.driver.find_elements(
+                    By.CSS_SELECTOR, "[data-testid][class*='ekybgc16']"
+                )
+                
+                for detail in all_details:
+                    try:
+                        ps = detail.find_elements(By.TAG_NAME, "p")
+                        if len(ps) >= 2:
+                            label = ps[0].text.strip()
+                            value = ps[1].text.strip().replace('\xa0', ' ')
+                            if label and value and label not in result and not self._should_exclude(label, value):
+                                result[label] = value
+                    except:
+                        continue
+            except:
+                pass
+            
+            # Способ 3: JavaScript извлечение
+            if len(result) < 5:
+                try:
+                    js_result = self.driver.execute_script("""
+                        var result = {};
+                        
+                        // Раскрываем аккордеоны
+                        document.querySelectorAll('button[aria-expanded="false"]').forEach(function(btn) {
+                            try { btn.click(); } catch(e) {}
+                        });
+                        
+                        // Ждём немного
+                        await new Promise(r => setTimeout(r, 300));
+                        
+                        // Извлекаем все элементы с data-testid
+                        var items = document.querySelectorAll('[data-testid]');
+                        items.forEach(function(item) {
+                            var ps = item.querySelectorAll('p');
+                            if (ps.length >= 2) {
+                                var label = ps[0].textContent.trim();
+                                var value = ps[1].textContent.trim();
+                                if (label && value && label !== value) {
+                                    result[label] = value;
+                                }
+                            }
+                        });
+                        
+                        return result;
+                    """)
+                    
+                    if js_result:
+                        for k, v in js_result.items():
+                            if k not in result and not self._should_exclude(k, v):
+                                result[k] = v.replace('\xa0', ' ')
+                except:
+                    pass
+            
+            logger.info(f"Otomoto details: {len(result)} параметров")
+            
+        except Exception as e:
+            logger.debug(f"Otomoto details error: {e}")
+        
+        return result
+    
+    def _extract_otomoto_equipment(self) -> Dict[str, List[str]]:
+        """Извлекает комплектацию Otomoto"""
+        result = {}
+        try:
+            # Разворачиваем список оборудования
+            try:
+                show_more = self.driver.find_elements(
+                    By.CSS_SELECTOR, "button[class*='show-more'], [class*='expand'], button"
+                )
+                for btn in show_more:
+                    if any(t in btn.text.lower() for t in ['pokaż', 'więcej', 'rozwiń', 'wyposażenie']):
+                        try:
+                            self.driver.execute_script("arguments[0].click();", btn)
+                            time.sleep(0.5)
+                        except:
+                            pass
+            except:
+                pass
+            
+            # Способ 1: список оборудования
+            try:
+                equipment_section = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='advert-features'], [class*='features'], [class*='equipment']"
+                )
+                
+                # Ищем категории
+                categories = equipment_section.find_elements(By.CSS_SELECTOR, "[class*='category'], h4, h5")
+                
+                if categories:
+                    for cat in categories:
+                        try:
+                            cat_name = cat.text.strip()
+                            if not cat_name:
+                                continue
+                            
+                            # Ищем элементы после категории
+                            items = []
+                            next_elem = cat.find_element(By.XPATH, "following-sibling::ul | following-sibling::div")
+                            li_items = next_elem.find_elements(By.TAG_NAME, "li")
+                            
+                            for li in li_items:
+                                item_text = li.text.strip()
+                                if item_text:
+                                    items.append(item_text)
+                            
+                            if items:
+                                result[cat_name] = items
+                        except:
+                            continue
+                else:
+                    # Нет категорий - все в один список
+                    items = []
+                    li_items = equipment_section.find_elements(By.TAG_NAME, "li")
+                    for li in li_items:
+                        item_text = li.text.strip()
+                        if item_text:
+                            items.append(item_text)
+                    if items:
+                        result["Wyposażenie"] = items
+            except:
+                pass
+            
+            # Способ 2: через JavaScript
+            if not result:
+                try:
+                    js_result = self.driver.execute_script("""
+                        var result = {};
+                        var features = document.querySelectorAll('[class*="feature"], [class*="equipment"] li');
+                        var items = [];
+                        features.forEach(function(f) {
+                            var text = f.textContent.trim();
+                            if (text && text.length < 100) {
+                                items.push(text);
+                            }
+                        });
+                        if (items.length > 0) {
+                            result['Wyposażenie'] = items;
+                        }
+                        return result;
+                    """)
+                    if js_result:
+                        result = js_result
+                except:
+                    pass
+                    
+        except Exception as e:
+            logger.debug(f"Otomoto equipment error: {e}")
+        return result
+    
+    def _extract_otomoto_description(self) -> str:
+        """Извлекает описание Otomoto"""
+        try:
+            # Способ 1: div с описанием
+            try:
+                desc_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='ad-description'], [class*='description'], .offer-description__description"
+                )
+                return desc_elem.text.strip()
+            except:
+                pass
+            
+            # Способ 2: JavaScript
+            try:
+                desc = self.driver.execute_script("""
+                    var elem = document.querySelector('[class*="description"]');
+                    if (elem) return elem.textContent.trim();
+                    return '';
+                """)
+                if desc:
+                    return desc
+            except:
+                pass
+                
+        except:
+            pass
+        return ""
+        
+        
+# ═══════════════════════════════════════════════════════════════
+# MOBILE.DE EXTRACTION
+# ═══════════════════════════════════════════════════════════════
+
+    def _extract_mobile_de(self, info: CarInfo) -> CarInfo:
+        """Извлечение данных с Mobile.de"""
+        info.title = self._extract_mobile_title()
+        info.price = self._extract_mobile_price()
+        info.overview = self._extract_mobile_params()
+        info.basic_data = self._extract_mobile_details()
+        info.equipment = self._extract_mobile_equipment()
+        info.description = self._extract_mobile_description()
+        return info
+
+    def _extract_mobile_title(self) -> str:
+        """Извлекает заголовок Mobile.de"""
+        try:
+            # Способ 1: h1 с заголовком
+            try:
+                title_elem = self.driver.find_element(By.CSS_SELECTOR, "h1#ad-title, h1[data-testid='ad-title']")
+                return title_elem.text.strip()
+            except:
+                pass
+            
+            # Способ 2: div с классом
+            try:
+                title_elem = self.driver.find_element(By.CSS_SELECTOR, "[class*='headline'], [class*='title']")
+                return title_elem.text.strip()
+            except:
+                pass
+            
+            # Способ 3: h1
+            try:
+                h1 = self.driver.find_element(By.TAG_NAME, "h1")
+                return h1.text.strip()
+            except:
+                pass
+            
+            # Способ 4: JavaScript
+            try:
+                title = self.driver.execute_script("""
+                    var h1 = document.querySelector('h1');
+                    if (h1) return h1.textContent.trim();
+                    var title = document.querySelector('[class*="headline"], [class*="title"]');
+                    if (title) return title.textContent.trim();
+                    return '';
+                """)
+                return title or ""
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Mobile.de title error: {e}")
+        return ""
+
+    def _extract_mobile_price(self) -> str:
+        """Извлекает цену Mobile.de"""
+        try:
+            # Способ 1: span с ценой
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='prime-price'], [class*='price-tag'], [class*='PriceInfo']"
+                )
+                price = price_elem.text.strip().replace('\xa0', ' ')
+                return price
+            except:
+                pass
+            
+            # Способ 2: JavaScript
+            try:
+                price = self.driver.execute_script("""
+                    var selectors = [
+                        '[data-testid="prime-price"]',
+                        '[class*="price"]',
+                        '[class*="Price"]'
+                    ];
+                    for (var i = 0; i < selectors.length; i++) {
+                        var elem = document.querySelector(selectors[i]);
+                        if (elem && /[€\\d]/.test(elem.textContent)) {
+                            return elem.textContent.trim();
+                        }
+                    }
+                    return '';
+                """)
+                if price:
+                    return price.replace('\xa0', ' ')
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Mobile.de price error: {e}")
+        return ""
+
+    def _extract_mobile_params(self) -> Dict[str, str]:
+        """Извлекает основные параметры Mobile.de"""
+        result = {}
+        
+        try:
+            # Способ 1: Ключевые данные
+            try:
+                key_facts = self.driver.find_elements(
+                    By.CSS_SELECTOR, "[data-testid='key-facts'] > div, [class*='key-fact'], [class*='VehicleOverview'] > div"
+                )
+                
+                for fact in key_facts:
+                    try:
+                        text = fact.text.strip()
+                        if '\n' in text:
+                            lines = text.split('\n')
+                            if len(lines) >= 2:
+                                label = lines[0].strip()
+                                value = lines[1].strip().replace('\xa0', ' ')
+                                if label and value and not self._should_exclude(label, value):
+                                    result[label] = value
+                    except:
+                        continue
+            except:
+                pass
+            
+            # Способ 2: Таблица характеристик
+            try:
+                rows = self.driver.find_elements(
+                    By.CSS_SELECTOR, "[class*='technical-data'] tr, [class*='specs'] tr, dl > div"
+                )
+                
+                for row in rows:
+                    try:
+                        cells = row.find_elements(By.TAG_NAME, "td")
+                        if len(cells) >= 2:
+                            label = cells[0].text.strip()
+                            value = cells[1].text.strip().replace('\xa0', ' ')
+                            if label and value and not self._should_exclude(label, value):
+                                result[label] = value
+                    except:
+                        continue
+            except:
+                pass
+            
+            # Способ 3: JavaScript
+            if not result:
+                try:
+                    js_result = self.driver.execute_script("""
+                        var result = {};
+                        
+                        // Ищем dt/dd пары
+                        var dts = document.querySelectorAll('dt');
+                        var dds = document.querySelectorAll('dd');
+                        for (var i = 0; i < Math.min(dts.length, dds.length); i++) {
+                            var label = dts[i].textContent.trim();
+                            var value = dds[i].textContent.trim();
+                            if (label && value) {
+                                result[label] = value;
+                            }
+                        }
+                        
+                        // Ищем div пары
+                        var divs = document.querySelectorAll('[class*="data-row"], [class*="spec-row"]');
+                        divs.forEach(function(div) {
+                            var spans = div.querySelectorAll('span');
+                            if (spans.length >= 2) {
+                                result[spans[0].textContent.trim()] = spans[1].textContent.trim();
+                            }
+                        });
+                        
+                        return result;
+                    """)
+                    
+                    if js_result:
+                        for k, v in js_result.items():
+                            if not self._should_exclude(k, v):
+                                result[k] = v.replace('\xa0', ' ')
+                except:
+                    pass
+            
+        except Exception as e:
+            logger.debug(f"Mobile.de params error: {e}")
+        
+        return result
+
+    def _extract_mobile_details(self) -> Dict[str, str]:
+        """Извлекает детальную информацию Mobile.de"""
+        result = {}
+        
+        try:
+            # Раскрываем все секции
+            try:
+                buttons = self.driver.find_elements(By.CSS_SELECTOR, "button[aria-expanded='false'], [class*='expand']")
+                for btn in buttons[:5]:
+                    try:
+                        self.driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(0.2)
+                    except:
+                        pass
+            except:
+                pass
+            
+            # Извлекаем все dt/dd
+            try:
+                dts = self.driver.find_elements(By.TAG_NAME, "dt")
+                dds = self.driver.find_elements(By.TAG_NAME, "dd")
+                
+                for dt, dd in zip(dts, dds):
+                    try:
+                        label = dt.text.strip()
+                        value = dd.text.strip().replace('\xa0', ' ')
+                        if label and value and not self._should_exclude(label, value):
+                            result[label] = value
+                    except:
+                        continue
+            except:
+                pass
+            
+        except Exception as e:
+            logger.debug(f"Mobile.de details error: {e}")
+        
+        return result
+
+    def _extract_mobile_equipment(self) -> Dict[str, List[str]]:
+        """Извлекает комплектацию Mobile.de"""
+        result = {}
+        
+        try:
+            # Раскрываем секцию
+            try:
+                btns = self.driver.find_elements(By.CSS_SELECTOR, "button")
+                for btn in btns:
+                    if any(t in btn.text.lower() for t in ['ausstattung', 'equipment', 'features', 'показать']):
+                        try:
+                            self.driver.execute_script("arguments[0].click();", btn)
+                            time.sleep(0.5)
+                        except:
+                            pass
+                        break
+            except:
+                pass
+            
+            # Извлекаем список
+            try:
+                items = self.driver.find_elements(
+                    By.CSS_SELECTOR, "[class*='equipment'] li, [class*='feature'] li, [class*='Feature'] li"
+                )
+                
+                equipment_list = []
+                for item in items:
+                    text = item.text.strip()
+                    if text and len(text) < 100:
+                        equipment_list.append(text)
+                
+                if equipment_list:
+                    result["Ausstattung"] = equipment_list
+            except:
+                pass
+            
+        except Exception as e:
+            logger.debug(f"Mobile.de equipment error: {e}")
+        
+        return result
+
+    def _extract_mobile_description(self) -> str:
+        """Извлекает описание Mobile.de"""
+        try:
+            try:
+                desc_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[data-testid='description'], [class*='description'], [class*='Description']"
+                )
+                return desc_elem.text.strip()
+            except:
+                pass
+        except:
+            pass
+        return ""
+        
+        
+    # ═══════════════════════════════════════════════════════════════
+    # AUTOPLIUS.LT EXTRACTION
+    # ═══════════════════════════════════════════════════════════════
+    
+    def _extract_autoplius(self, info: CarInfo) -> CarInfo:
+        """Извлечение данных с Autoplius.lt"""
+        
+        # КРИТИЧЕСКИ ВАЖНО: Ждем загрузки страницы
+        try:
+            # Ждем появления цены (индикатор полной загрузки)
+            WebDriverWait(self.driver, 10).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".announcement-price, .price, [class*='price']"))
+            )
+            time.sleep(0.5)  # Дополнительная задержка для JavaScript
+        except TimeoutException:
+            logger.warning("Autoplius: Таймаут ожидания загрузки цены")
+        
+        info.title = self._extract_autoplius_title()
+        info.price = self._extract_autoplius_price()
+        info.overview = self._extract_autoplius_params()
+        info.description = self._extract_autoplius_description()
+        return info
+    
+    def _extract_autoplius_title(self) -> str:
+        """Извлекает заголовок Autoplius"""
+        try:
+            # Способ 1: h1 с классом page-title
+            try:
+                title_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, ".page-title h1, .page-title"
+                )
+                title_text = title_elem.text.strip()
+                if title_text and len(title_text) > 5:
+                    return title_text
+            except:
+                pass
+            
+            # Способ 2: любой h1
+            try:
+                h1 = self.driver.find_element(By.TAG_NAME, "h1")
+                title_text = h1.text.strip()
+                if title_text and len(title_text) > 5:
+                    return title_text
+            except:
+                pass
+            
+            # Способ 3: title страницы (содержит марку и модель)
+            try:
+                page_title = self.driver.title
+                # Убираем " - Autoplius.lt" и подобное
+                title_text = re.sub(r'\s*[-|]\s*(Autoplius|autoplius\.lt).*', '', page_title).strip()
+                if title_text and len(title_text) > 5:
+                    return title_text
+            except:
+                pass
+            
+            # Способ 4: JavaScript поиск
+            try:
+                title = self.driver.execute_script(r"""
+                    // Пробуем разные варианты
+                    var h1 = document.querySelector('.page-title h1');
+                    if (h1 && h1.textContent.trim().length > 5) return h1.textContent.trim();
+                    
+                    h1 = document.querySelector('.page-title');
+                    if (h1 && h1.textContent.trim().length > 5) return h1.textContent.trim();
+                    
+                    h1 = document.querySelector('h1');
+                    if (h1 && h1.textContent.trim().length > 5) return h1.textContent.trim();
+                    
+                    // Пробуем из title страницы
+                    var pageTitle = document.title;
+                    if (pageTitle) {
+                        var cleaned = pageTitle.replace(/\s*[-|]\s*(Autoplius|autoplius\.lt).*/i, '').trim();
+                        if (cleaned.length > 5) return cleaned;
+                    }
+                    
+                    return '';
+                """)
+                if title:
+                    return title
+            except:
+                pass
+            
+            # Способ 5: Из meta тегов
+            try:
+                meta_title = self.driver.find_element(
+                    By.CSS_SELECTOR, "meta[property='og:title'], meta[name='title']"
+                )
+                title_text = meta_title.get_attribute("content")
+                if title_text:
+                    title_text = re.sub(r'\s*[-|]\s*(Autoplius|autoplius\.lt).*', '', title_text).strip()
+                    if len(title_text) > 5:
+                        return title_text
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Autoplius title error: {e}")
+        return ""
+    
+    def _extract_autoplius_price(self) -> str:
+        """Извлекает цену Autoplius"""
+        try:
+            # Способ 1: div.price с валютой
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "div.price, .announcement-price .price"
+                )
+                # Получаем текст без вложенных элементов предупреждений
+                price_text = self.driver.execute_script("""
+                    var elem = arguments[0];
+                    var price = '';
+                    for (var i = 0; i < elem.childNodes.length; i++) {
+                        var node = elem.childNodes[i];
+                        if (node.nodeType === Node.TEXT_NODE) {
+                            price += node.textContent;
+                        } else if (node.classList && node.classList.contains('default-currency')) {
+                            price += node.textContent;
+                        }
+                    }
+                    return price.trim();
+                """, price_elem)
+                
+                if price_text:
+                    # Очищаем и форматируем
+                    price_text = price_text.replace('\xa0', ' ').strip()
+                    price_text = re.sub(r'\s+', ' ', price_text)
+                    return price_text
+            except:
+                pass
+            
+            # Способ 2: JavaScript поиск
+            try:
+                price = self.driver.execute_script("""
+                    var priceDiv = document.querySelector('div.price');
+                    if (priceDiv) {
+                        var text = '';
+                        priceDiv.childNodes.forEach(function(node) {
+                            if (node.nodeType === Node.TEXT_NODE) {
+                                text += node.textContent;
+                            } else if (node.classList && node.classList.contains('default-currency')) {
+                                text += ' ' + node.textContent;
+                            }
+                        });
+                        return text.trim();
+                    }
+                    return '';
+                """)
+                if price:
+                    return price.replace('\xa0', ' ').strip()
+            except:
+                pass
+            
+            # Способ 3: Просто текст из .price
+            try:
+                price_elem = self.driver.find_element(By.CSS_SELECTOR, "div.price")
+                price_text = price_elem.text.split('\n')[0].strip()
+                return price_text
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Autoplius price error: {e}")
+        return ""
+    
+    def _extract_autoplius_params(self) -> Dict[str, str]:
+        """Извлекает параметры автомобиля Autoplius"""
+        result = {}
+        
+        try:
+            # Ждем появления параметров
+            try:
+                WebDriverWait(self.driver, 5).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, ".parameter-row"))
+                )
+            except:
+                pass
+            
+            # Способ 1: div.parameter-row с label и value
+            try:
+                rows = self.driver.find_elements(
+                    By.CSS_SELECTOR, "div.parameter-row"
+                )
+                
+                logger.info(f"Autoplius params: найдено {len(rows)} строк параметров")
+                
+                for row in rows:
+                    try:
+                        # Пропускаем специальные строки
+                        row_class = row.get_attribute("class") or ""
+                        if any(skip in row_class for skip in ["contacts", "price", "ask-vin", "inbank", "calculator"]):
+                            continue
+                        
+                        label_elem = row.find_element(By.CSS_SELECTOR, ".parameter-label")
+                        value_elem = row.find_element(By.CSS_SELECTOR, ".parameter-value")
+                        
+                        label = label_elem.text.strip()
+                        value = value_elem.text.strip().replace('\xa0', ' ')
+                        
+                        # Убираем лишние переводы строк и пробелы
+                        value = ' '.join(value.split())
+                        
+                        if label and value and not self._should_exclude(label, value):
+                            result[label] = value
+                            logger.debug(f"  Параметр: {label} = {value[:50]}")
+                    except:
+                        continue
+                        
+                if result:
+                    logger.info(f"Autoplius params: извлечено {len(result)} параметров")
+            except Exception as e:
+                logger.warning(f"Autoplius params (способ 1) error: {e}")
+            
+            # Способ 2: JavaScript извлечение (fallback)
+            if len(result) < 3:
+                try:
+                    js_result = self.driver.execute_script(r"""
+                        var result = {};
+                        var rows = document.querySelectorAll('div.parameter-row');
+                        
+                        rows.forEach(function(row) {
+                            var className = row.className || '';
+                            if (className.indexOf('contacts') !== -1 || 
+                                className.indexOf('price') !== -1 ||
+                                className.indexOf('ask-vin') !== -1 ||
+                                className.indexOf('inbank') !== -1 ||
+                                className.indexOf('calculator') !== -1) {
+                                return;
+                            }
+                            
+                            var label = row.querySelector('.parameter-label');
+                            var value = row.querySelector('.parameter-value');
+                            
+                            if (label && value) {
+                                var labelText = label.textContent.trim();
+                                var valueText = value.textContent.trim().replace(/\s+/g, ' ');
+                                
+                                if (labelText && valueText && valueText.length < 200) {
+                                    result[labelText] = valueText;
+                                }
+                            }
+                        });
+                        
+                        return result;
+                    """)
+                    
+                    if js_result:
+                        for k, v in js_result.items():
+                            if not self._should_exclude(k, v):
+                                result[k] = v.replace('\xa0', ' ')
+                        logger.info(f"Autoplius params (JS): {len(js_result)} параметров")
+                except Exception as e:
+                    logger.warning(f"Autoplius params (способ 2) error: {e}")
+            
+            logger.info(f"Autoplius params итого: {len(result)} параметров")
+            
+        except Exception as e:
+            logger.error(f"Autoplius params error: {e}")
+        
+        return result
+    
+    def _extract_autoplius_description(self) -> str:
+        """Извлекает описание Autoplius"""
+        try:
+            # Способ 1: Блок announcement-description
+            try:
+                desc_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, ".announcement-description"
+                )
+                desc_text = desc_elem.text.strip()
+                if desc_text:
+                    return desc_text
+            except:
+                pass
+            
+            # Способ 2: Любой элемент с классом description
+            try:
+                desc_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='description']"
+                )
+                desc_text = desc_elem.text.strip()
+                if desc_text and len(desc_text) > 50:  # Проверяем что это реально описание
+                    return desc_text
+            except:
+                pass
+            
+            # Способ 3: JavaScript поиск текстового блока с описанием
+            try:
+                desc = self.driver.execute_script(r"""
+                    // Ищем блок с описанием
+                    var descElem = document.querySelector('.announcement-description');
+                    if (descElem) return descElem.textContent.trim();
+                    
+                    // Ищем любой элемент с description в классе
+                    var elems = document.querySelectorAll('[class*="description"]');
+                    for (var i = 0; i < elems.length; i++) {
+                        var text = elems[i].textContent.trim();
+                        if (text.length > 50) {
+                            return text;
+                        }
+                    }
+                    
+                    // Ищем в параграфах внутри announcement
+                    var annElem = document.querySelector('[class*="announcement"]');
+                    if (annElem) {
+                        var paragraphs = annElem.querySelectorAll('p');
+                        var texts = [];
+                        paragraphs.forEach(function(p) {
+                            var txt = p.textContent.trim();
+                            if (txt.length > 20) {
+                                texts.push(txt);
+                            }
+                        });
+                        if (texts.length > 0) {
+                            return texts.join('\n\n');
+                        }
+                    }
+                    
+                    return '';
+                """)
+                if desc:
+                    return desc
+            except:
+                pass
+            
+            # Способ 4: Поиск всех <p> тегов в нужной области
+            try:
+                # Ищем контейнер с объявлением
+                announcement_area = None
+                try:
+                    announcement_area = self.driver.find_element(
+                        By.CSS_SELECTOR, "[class*='announcement-container'], [class*='announcement-content']"
+                    )
+                except:
+                    pass
+                
+                if announcement_area:
+                    paragraphs = announcement_area.find_elements(By.TAG_NAME, "p")
+                    desc_parts = []
+                    for p in paragraphs:
+                        text = p.text.strip()
+                        if text and len(text) > 20:
+                            desc_parts.append(text)
+                    if desc_parts:
+                        return "\n\n".join(desc_parts)
+            except:
+                pass
+                
+        except:
+            pass
+        return ""
+
+    
+    # ═══════════════════════════════════════════════════════════════
+    # OPENLANE.EU EXTRACTION
+    # ═══════════════════════════════════════════════════════════════
+    
+    def _extract_openlane(self, info: CarInfo) -> CarInfo:
+        """Извлечение данных с Openlane.eu"""
+        
+        # Ждем загрузки страницы
+        try:
+            WebDriverWait(self.driver, 10).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "h1, .rc-CarTitle, [class*='CarTitle']"))
+            )
+            time.sleep(1)  # Дополнительная задержка для React
+        except TimeoutException:
+            logger.warning("Openlane: Таймаут ожидания загрузки")
+        
+        info.title = self._extract_openlane_title()
+        info.price = self._extract_openlane_price()
+        info.overview = self._extract_openlane_params()
+        info.equipment = self._extract_openlane_equipment()
+        info.description = self._extract_openlane_description()
+        return info
+    
+    def _extract_openlane_title(self) -> str:
+        """Извлекает заголовок Openlane"""
+        try:
+            # Способ 1: h1 с классом heading
+            try:
+                title_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "h1[class*='heading'], .rc-CarTitle h1, [class*='PageTitle'] h1"
+                )
+                title_text = title_elem.text.strip()
+                if title_text and len(title_text) > 5:
+                    return title_text
+            except:
+                pass
+            
+            # Способ 2: любой h1
+            try:
+                h1 = self.driver.find_element(By.TAG_NAME, "h1")
+                title_text = h1.text.strip()
+                if title_text and len(title_text) > 5:
+                    return title_text
+            except:
+                pass
+            
+            # Способ 3: title страницы
+            try:
+                page_title = self.driver.title
+                title_text = re.sub(r'\s*[-|]\s*(Openlane|openlane\.eu).*', '', page_title).strip()
+                if title_text and len(title_text) > 5:
+                    return title_text
+            except:
+                pass
+            
+            # Способ 4: JavaScript
+            try:
+                title = self.driver.execute_script(r"""
+                    var h1 = document.querySelector('h1[class*="heading"]');
+                    if (h1 && h1.textContent.trim().length > 5) return h1.textContent.trim();
+                    
+                    h1 = document.querySelector('.rc-CarTitle h1');
+                    if (h1 && h1.textContent.trim().length > 5) return h1.textContent.trim();
+                    
+                    h1 = document.querySelector('h1');
+                    if (h1 && h1.textContent.trim().length > 5) return h1.textContent.trim();
+                    
+                    return '';
+                """)
+                if title:
+                    return title
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Openlane title error: {e}")
+        return ""
+    
+    def _extract_openlane_price(self) -> str:
+        """Извлекает цену Openlane"""
+        try:
+            # Способ 1: Элементы с ценой (обычно в сайдбаре)
+            try:
+                price_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='price'], [class*='Price'], [data-testid*='price']"
+                )
+                price_text = price_elem.text.strip()
+                if price_text and any(c.isdigit() for c in price_text):
+                    return price_text.split('\n')[0].strip()
+            except:
+                pass
+            
+            # Способ 2: JavaScript поиск
+            try:
+                price = self.driver.execute_script("""
+                    var priceElem = document.querySelector('[class*="price"], [class*="Price"]');
+                    if (priceElem) {
+                        return priceElem.textContent.trim().split('\\n')[0];
+                    }
+                    return '';
+                """)
+                if price and any(c.isdigit() for c in price):
+                    return price
+            except:
+                pass
+                
+        except Exception as e:
+            logger.debug(f"Openlane price error: {e}")
+        return ""
+    
+    def _extract_openlane_params(self) -> Dict[str, str]:
+        """Извлекает параметры автомобиля Openlane"""
+        result = {}
+        
+        try:
+            # Ждем появления параметров
+            try:
+                WebDriverWait(self.driver, 5).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, ".lines-group .line, .rc-CarProfile"))
+                )
+            except:
+                pass
+            
+            # Способ 1: div.line с row и col-6
+            try:
+                rows = self.driver.find_elements(
+                    By.CSS_SELECTOR, ".lines-group .line"
+                )
+                
+                logger.info(f"Openlane params: найдено {len(rows)} строк параметров")
+                
+                for row in rows:
+                    try:
+                        cols = row.find_elements(By.CSS_SELECTOR, ".col-6")
+                        if len(cols) >= 2:
+                            label = cols[0].text.strip()
+                            value = cols[1].text.strip().replace('\xa0', ' ')
+                            
+                            # Убираем лишние переводы строк
+                            value = ' '.join(value.split())
+                            
+                            if label and value and not self._should_exclude(label, value):
+                                result[label] = value
+                                logger.debug(f"  Параметр: {label} = {value[:50]}")
+                    except:
+                        continue
+                        
+                if result:
+                    logger.info(f"Openlane params: извлечено {len(result)} параметров")
+            except Exception as e:
+                logger.warning(f"Openlane params (способ 1) error: {e}")
+            
+            # Способ 2: JavaScript извлечение
+            if len(result) < 3:
+                try:
+                    js_result = self.driver.execute_script(r"""
+                        var result = {};
+                        var rows = document.querySelectorAll('.lines-group .line');
+                        
+                        rows.forEach(function(row) {
+                            var cols = row.querySelectorAll('.col-6');
+                            if (cols.length >= 2) {
+                                var label = cols[0].textContent.trim();
+                                var value = cols[1].textContent.trim().replace(/\s+/g, ' ');
+                                
+                                if (label && value && value.length < 200) {
+                                    result[label] = value;
+                                }
+                            }
+                        });
+                        
+                        return result;
+                    """)
+                    
+                    if js_result:
+                        for k, v in js_result.items():
+                            if not self._should_exclude(k, v):
+                                result[k] = v.replace('\xa0', ' ')
+                        logger.info(f"Openlane params (JS): {len(js_result)} параметров")
+                except Exception as e:
+                    logger.warning(f"Openlane params (способ 2) error: {e}")
+            
+            # Способ 3: Альтернативные селекторы
+            if len(result) < 3:
+                try:
+                    profile_elem = self.driver.find_element(By.CSS_SELECTOR, ".rc-CarProfile")
+                    sections = profile_elem.find_elements(By.TAG_NAME, "section")
+                    
+                    for section in sections:
+                        try:
+                            lines = section.find_elements(By.CSS_SELECTOR, ".line")
+                            for line in lines:
+                                cols = line.find_elements(By.CSS_SELECTOR, "div[class*='col']")
+                                if len(cols) >= 2:
+                                    label = cols[0].text.strip()
+                                    value = cols[1].text.strip()
+                                    if label and value:
+                                        result[label] = value
+                        except:
+                            continue
+                except:
+                    pass
+            
+            logger.info(f"Openlane params итого: {len(result)} параметров")
+            
+        except Exception as e:
+            logger.error(f"Openlane params error: {e}")
+        
+        return result
+    
+    def _extract_openlane_equipment(self) -> Dict[str, List[str]]:
+        """Извлекает комплектацию Openlane"""
+        result = {}
+        
+        try:
+            # Пробуем перейти на вкладку Equipment
+            try:
+                equipment_tab = self.driver.find_element(
+                    By.CSS_SELECTOR, "[class*='tab'][class*='equipment'], li[class*='equipment'], .uitest-tab-equipment"
+                )
+                if equipment_tab.is_displayed():
+                    equipment_tab.click()
+                    time.sleep(1)
+            except:
+                pass
+            
+            # Способ 1: Ищем чекбоксы или списки оборудования
+            try:
+                equipment_items = self.driver.find_elements(
+                    By.CSS_SELECTOR, ".equipment-item, [class*='equipment'] li, [class*='Equipment'] li"
+                )
+                
+                if equipment_items:
+                    items_list = []
+                    for item in equipment_items:
+                        text = item.text.strip()
+                        if text and len(text) > 2:
+                            items_list.append(text)
+                    
+                    if items_list:
+                        result["Оборудование"] = items_list
+                        logger.info(f"Openlane equipment: {len(items_list)} опций")
+            except:
+                pass
+            
+            # Способ 2: JavaScript поиск
+            if not result:
+                try:
+                    js_result = self.driver.execute_script(r"""
+                        var items = [];
+                        
+                        // Ищем элементы с оборудованием
+                        document.querySelectorAll('[class*="equipment"] li, [class*="Equipment"] li, .equipment-item').forEach(function(el) {
+                            var text = el.textContent.trim();
+                            if (text && text.length > 2 && text.length < 200) {
+                                items.push(text);
+                            }
+                        });
+                        
+                        return items;
+                    """)
+                    
+                    if js_result:
+                        result["Оборудование"] = js_result
+                except:
+                    pass
+                    
+        except Exception as e:
+            logger.debug(f"Openlane equipment error: {e}")
+        
+        return result
+    
+    def _extract_openlane_description(self) -> str:
+        """Извлекает описание Openlane"""
+        try:
+            # Способ 1: Блок с описанием
+            try:
+                desc_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, ".description, [class*='description'], [class*='Description']"
+                )
+                desc_text = desc_elem.text.strip()
+                if desc_text and len(desc_text) > 20:
+                    return desc_text
+            except:
+                pass
+            
+            # Способ 2: Reference номер как часть описания
+            try:
+                ref_elem = self.driver.find_element(
+                    By.CSS_SELECTOR, ".ref, [class*='refnr'], .uitest-refnr"
+                )
+                ref_text = ref_elem.text.strip()
+                if ref_text:
+                    return f"Reference: {ref_text}"
+            except:
+                pass
+                
+        except:
+            pass
+        return ""
+
+    
+    # ═══════════════════════════════════════════════════════════════
+    # GENERIC EXTRACTION
+    # ═══════════════════════════════════════════════════════════════
+    
+    def _extract_generic_title(self) -> str:
+        """Универсальное извлечение заголовка"""
+        try:
+            h1 = self.driver.find_element(By.TAG_NAME, "h1")
+            return h1.text.strip()
+        except:
+            return ""
+    
+    def _extract_generic_price(self) -> str:
+        """Универсальное извлечение цены"""
+        try:
+            # Ищем элементы с ценой
+            price_patterns = [
+                r'[\d\s,.]+\s*(PLN|zł|€|EUR|\$|USD)',
+                r'(PLN|zł|€|EUR|\$|USD)\s*[\d\s,.]+',
+            ]
+            
+            elements = self.driver.find_elements(By.XPATH, "//*[contains(text(), 'PLN') or contains(text(), '€') or contains(text(), 'zł')]")
+            for elem in elements[:5]:
+                text = elem.text.strip()
+                for pattern in price_patterns:
+                    match = re.search(pattern, text, re.I)
+                    if match:
+                        return match.group(0).strip()
+        except:
+            pass
+        return ""
+    
+    def _should_exclude(self, key: str, value: str) -> bool:
+        """Проверяет исключения"""
+        key_lower = key.lower()
+        value_lower = value.lower()
+        for exclude in self.EXCLUDE_FIELDS:
+            if exclude in key_lower or exclude in value_lower:
+                return True
+        return False
+    
+    # ═══════════════════════════════════════════════════════════════
+    # FORMATTING
+    # ═══════════════════════════════════════════════════════════════
+    
+    def format_text_short(self, info: CarInfo) -> str:
+        """Краткий формат"""
+        lines = []
+        separator = "=" * 60
+        
+        lines.append(separator)
+        lines.append("ИНФОРМАЦИЯ ОБ АВТОМОБИЛЕ")
+        lines.append(separator)
+        lines.append("")
+        lines.append(f"Ссылка: {info.url}")
+        lines.append("")
+        
+        if info.title:
+            lines.append(info.title)
+            lines.append("")
+        
+        if info.price:
+            lines.append(f"Цена: {info.price}")
+            lines.append("")
+        
+        # Все параметры
+        for key, value in info.overview.items():
+            lines.append(f"{key}: {value}")
+        for key, value in info.basic_data.items():
+            lines.append(f"{key}: {value}")
+        for key, value in info.history.items():
+            lines.append(f"{key}: {value}")
+        
+        if info.overview or info.basic_data or info.history:
+            lines.append("")
+        
+        for key, value in info.technical.items():
+            lines.append(f"{key}: {value}")
+        for key, value in info.energy.items():
+            lines.append(f"{key}: {value}")
+        
+        if info.color:
+            lines.append("")
+            lines.append("-" * 40)
+            lines.append("ЦВЕТ И ОБИВКА" if info.site in ("autoscout24", "openlane") else "KOLOR")
+            lines.append("-" * 40)
+            for key, value in info.color.items():
+                lines.append(f"{key}: {value}")
+        
+        lines.append("")
+        lines.append(separator)
+        lines.append(f"Дата сохранения: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(separator)
+        
+        return "\n".join(lines)
+    
+    def format_text_full(self, info: CarInfo) -> str:
+        """Полный формат с комплектацией"""
+        lines = []
+        separator = "=" * 60
+        
+        lines.append(separator)
+        lines.append("ПОЛНАЯ ИНФОРМАЦИЯ ОБ АВТОМОБИЛЕ")
+        lines.append(separator)
+        lines.append("")
+        lines.append(f"Ссылка: {info.url}")
+        lines.append(f"Сайт: {info.site}")
+        lines.append("")
+        
+        if info.title:
+            lines.append(f"Автомобиль: {info.title}")
+        if info.price:
+            lines.append(f"Цена: {info.price}")
+        lines.append("")
+        
+        if info.overview:
+            lines.append("-" * 40)
+            lines.append("ПАРАМЕТРЫ" if info.site == "otomoto" else "КРАТКАЯ ИНФОРМАЦИЯ")
+            lines.append("-" * 40)
+            for k, v in info.overview.items():
+                lines.append(f"{k}: {v}")
+            lines.append("")
+        
+        if info.basic_data:
+            lines.append("-" * 40)
+            lines.append("ОСНОВНЫЕ ДАННЫЕ")
+            lines.append("-" * 40)
+            for k, v in info.basic_data.items():
+                lines.append(f"{k}: {v}")
+            lines.append("")
+        
+        if info.history:
+            lines.append("-" * 40)
+            lines.append("ИСТОРИЯ АВТОМОБИЛЯ")
+            lines.append("-" * 40)
+            for k, v in info.history.items():
+                lines.append(f"{k}: {v}")
+            lines.append("")
+        
+        if info.technical:
+            lines.append("-" * 40)
+            lines.append("ТЕХНИЧЕСКИЕ ДАННЫЕ")
+            lines.append("-" * 40)
+            for k, v in info.technical.items():
+                lines.append(f"{k}: {v}")
+            lines.append("")
+        
+        if info.energy:
+            lines.append("-" * 40)
+            lines.append("ЭНЕРГОПОТРЕБЛЕНИЕ")
+            lines.append("-" * 40)
+            for k, v in info.energy.items():
+                lines.append(f"{k}: {v}")
+            lines.append("")
+        
+        if info.equipment:
+            lines.append("-" * 40)
+            lines.append("КОМПЛЕКТАЦИЯ" if info.site in ("autoscout24", "openlane") else "WYPOSAŻENIE")
+            lines.append("-" * 40)
+            for category, items in info.equipment.items():
+                lines.append(f"\n{category}:")
+                for item in items:
+                    lines.append(f"  • {item}")
+            lines.append("")
+        
+        if info.color:
+            lines.append("-" * 40)
+            lines.append("ЦВЕТ И ОБИВКА" if info.site in ("autoscout24", "openlane") else "KOLOR")
+            lines.append("-" * 40)
+            for k, v in info.color.items():
+                lines.append(f"{k}: {v}")
+            lines.append("")
+        
+        if info.description:
+            lines.append("-" * 40)
+            lines.append("ОПИСАНИЕ")
+            lines.append("-" * 40)
+            lines.append(info.description[:2000])  # Ограничиваем длину
+            lines.append("")
+        
+        lines.append(separator)
+        lines.append(f"Дата сохранения: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(separator)
+        
+        return "\n".join(lines)
+    
+    def save_to_file(self, info: CarInfo, folder: str) -> Tuple[str, str]:
+        """Сохраняет в два файла"""
+        short_path = ""
+        full_path = ""
+        
+        try:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            safe_title = safe_slug(info.title or "auto", maxlen=50)
+            
+            filename_short = f"info_{safe_title}.txt"
+            filepath_short = Path(folder) / filename_short
+            counter = 1
+            while filepath_short.exists():
+                filename_short = f"info_{safe_title}_{counter}.txt"
+                filepath_short = Path(folder) / filename_short
+                counter += 1
+            filepath_short.write_text(self.format_text_short(info), encoding='utf-8')
+            short_path = str(filepath_short)
+            
+            filename_full = f"полная_информация_{safe_title}.txt"
+            filepath_full = Path(folder) / filename_full
+            counter = 1
+            while filepath_full.exists():
+                filename_full = f"полная_информация_{safe_title}_{counter}.txt"
+                filepath_full = Path(folder) / filename_full
+                counter += 1
+            filepath_full.write_text(self.format_text_full(info), encoding='utf-8')
+            full_path = str(filepath_full)
+            
+        except Exception as e:
+            logger.error(f"Ошибка сохранения: {e}")
+        
+        return short_path, full_path
+
+
+# ═══════════════════════════════════════════════════════════════
+# PIPELINE
+# ═══════════════════════════════════════════════════════════════
+
+class Pipeline:
+    def __init__(self, config: AppConfig, callback: Callable = None):
+        self.config = config
+        self.cb = callback or (lambda *a: None)
+        
+        self.cache = LRUCache(config.cache_size_mb)
+        
+        self.session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=20, pool_maxsize=20, max_retries=2
+        )
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+        self.session.headers["User-Agent"] = USER_AGENT
+        
+        self.dl_queue: Queue = Queue()
+        self.proc_queue: Queue = Queue()
+        self.result_queue: Queue = Queue()
+        
+        self.stop = Event()
+        self.stats = DownloadStats()
+        self._workers: List[Thread] = []
+        self._hashes_lock = Lock()
+        self._phashes: list = []
+    
+    def log(self, msg: str):
+        self.cb("log", msg)
+    
+    def _dl_worker(self):
+            while not self.stop.is_set():
+                try:
+                    url = self.dl_queue.get(timeout=0.5)
+                except Empty:
+                    continue
+                if url is None:
+                    break
+                try:
+                    cached = self.cache.get(url)
+                    if cached:
+                        self.proc_queue.put((url, cached, "cached"))
+                    else:
+                        # Специальные заголовки для разных сайтов
+                        headers = {"User-Agent": USER_AGENT}
+                        
+                        # Для Mobile.de добавляем referer и другие заголовки
+                        # Для Mobile.de и classistatic.de добавляем заголовки
+                        if "mobile.de" in url.lower() or "classistatic.de" in url.lower():
+                            headers["Referer"] = "https://www.mobile.de/"
+                            headers["Accept"] = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+                            headers["Accept-Language"] = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
+                            headers["Sec-Fetch-Dest"] = "image"
+                            headers["Sec-Fetch-Mode"] = "no-cors"
+                            headers["Sec-Fetch-Site"] = "same-site"
+                        
+                        # Для Openlane CDN
+                        elif "openlane.eu" in url.lower() or "images.openlane.eu" in url.lower():
+                            headers["Referer"] = "https://www.openlane.eu/"
+                            headers["Accept"] = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+                            headers["Accept-Language"] = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
+                            headers["Sec-Fetch-Dest"] = "image"
+                            headers["Sec-Fetch-Mode"] = "no-cors"
+                            headers["Sec-Fetch-Site"] = "cross-site"
+                        
+                        r = self.session.get(url, timeout=REQUEST_TIMEOUT, headers=headers)
+                        r.raise_for_status()
+                        content = r.content
+                        self.cache.put(url, content)
+                        self.proc_queue.put((url, content, "ok"))
+                except Exception as e:
+                    self.proc_queue.put((url, None, str(e)))
+    
+    def _proc_worker(self, folder: str, hashes: Set[str]):
+        while not self.stop.is_set():
+            try:
+                item = self.proc_queue.get(timeout=0.5)
+            except Empty:
+                continue
+            if item is None:
+                break
+            url, content, status = item
+            if content is None:
+                self.stats.inc_errors()
+                self.result_queue.put((url, False, f"error: {status}"))
+                continue
+            
+            # Проверка лимита фото для демо
+            if self.max_photos > 0 and self.stats.saved >= self.max_photos:
+                self.result_queue.put((url, False, "demo_limit"))
+                continue
+            
+            try:
+                h = hashlib.sha256(content).hexdigest()
+                with self._hashes_lock:
+                    if h in hashes:
+                        self.stats.inc_duplicates()
+                        self.result_queue.put((url, False, "duplicate"))
+                        continue
+                    hashes.add(h)
+                
+                if not self.config.skip_validation:
+                    ok, msg = validate_image(content)
+                    if not ok:
+                        self.stats.inc_filtered_size()
+                        self.result_queue.put((url, False, f"size: {msg}"))
+                        continue
+                
+                img = Image.open(BytesIO(content)).convert("RGB")
+                
+                # Перцептивный дубликат: то же фото в другом размере/сжатии.
+                # SHA256 такое не ловит (байты разные) — из-за этого раньше
+                # сохранялись копии одной фотографии в нескольких размерах.
+                try:
+                    ph = phash64(img)
+                    with self._hashes_lock:
+                        if any(bin(ph ^ old).count("1") <= 5 for old in self._phashes):
+                            self.stats.inc_duplicates()
+                            self.result_queue.put((url, False, "duplicate (visual)"))
+                            continue
+                        self._phashes.append(ph)
+                except Exception:
+                    pass
+                
+                category = "photo"
+                if self.config.use_ai_filter and clip_model.is_loaded:
+                    is_car, category, conf = clip_model.is_car_photo(
+                        img, self.config.ai_filter_type, self.config.ai_threshold
+                    )
+                    if not is_car:
+                        self.stats.inc_filtered_ai()
+                        self.result_queue.put((url, False, f"ai: {conf:.0%}"))
+                        continue
+                    if category == "exterior":
+                        self.stats.inc_exterior()
+                    elif category == "interior":
+                        self.stats.inc_interior()
+                
+                # Добавление водяного знака для демо
+                if self.max_photos > 0:
+                    img = self._add_watermark(img)
+                
+                saved_num = self.stats.inc_saved()
+                w, ht = img.size
+                fname = f"photo_{saved_num:03d}_{category}_{w}x{ht}.jpg"
+                fpath = Path(folder) / fname
+                img.save(str(fpath), "JPEG", quality=92)
+                self.result_queue.put((url, True, fname))
+            except Exception as e:
+                self.stats.inc_errors()
+                self.result_queue.put((url, False, f"error: {e}"))
+    
+    def _add_watermark(self, img: Image.Image) -> Image.Image:
+        """Добавляет водяной знак для демо-режима"""
+        try:
+            from PIL import ImageDraw, ImageFont
+            
+            draw = ImageDraw.Draw(img)
+            w, h = img.size
+            
+            text = "DEMO"
+            
+            # Пытаемся использовать крупный шрифт
+            try:
+                font = ImageFont.truetype("arial.ttf", min(w, h) // 8)
+            except:
+                font = ImageFont.load_default()
+            
+            # Получаем размер текста
+            bbox = draw.textbbox((0, 0), text, font=font)
+            text_w = bbox[2] - bbox[0]
+            text_h = bbox[3] - bbox[1]
+            
+            # Позиция по центру
+            x = (w - text_w) // 2
+            y = (h - text_h) // 2
+            
+            # ФИКС: прозрачность работает только через RGBA-слой + alpha_composite,
+            # раньше fill с альфой игнорировался и знак был сплошным
+            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            odraw = ImageDraw.Draw(overlay)
+            odraw.text((x+2, y+2), text, fill=(0, 0, 0, 90), font=font)      # Тень
+            odraw.text((x, y), text, fill=(255, 255, 255, 130), font=font)   # Текст
+            img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+            
+            return img
+        except:
+            return img
+    
+    def run(self, urls: List[str], folder: str, max_photos: int = 0) -> int:
+        """
+        max_photos: ограничение количества фото (0 = без ограничений)
+        """
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        self.stats.reset()
+        self.stats.start_time = time.time()
+        self.stats.total_found = len(urls)
+        hashes: Set[str] = set()
+        self._phashes: list = []
+        self.stop.clear()
+        self._workers.clear()
+        
+        # Ограничение для демо
+        self.max_photos = max_photos
+        
+        for i in range(self.config.download_workers):
+            t = Thread(target=self._dl_worker, daemon=True, name=f"DL-{i}")
+            t.start()
+            self._workers.append(t)
+        
+        for i in range(self.config.process_workers):
+            t = Thread(target=self._proc_worker, args=(folder, hashes), daemon=True, name=f"Proc-{i}")
+            t.start()
+            self._workers.append(t)
+        
+        unique = list(dict.fromkeys(urls))
+        total = len(unique)
+        self.log(f"📦 Pipeline: {total} URL, {self.config.download_workers} потоков")
+        
+        for url in unique:
+            self.dl_queue.put(url)
+        
+        processed = 0
+        timeout_count = 0
+        max_timeouts = 60
+        
+        while processed < total and not self.stop.is_set():
+            try:
+                url, success, info = self.result_queue.get(timeout=1.0)
+                processed += 1
+                timeout_count = 0
+                if success:
+                    self.log(f"💾 {info}")
+                elif "error" in info.lower():
+                    self.log(f"❌ {info[:50]}")
+                self.cb("progress", processed, total)
+                self.cb("stats", self.stats)
+            except Empty:
+                timeout_count += 1
+                if timeout_count >= max_timeouts:
+                    self.log(f"⚠️ Таймаут, обработано {processed}/{total}")
+                    break
+                continue
+        
+        self.shutdown()
+        return self.stats.saved
+    
+    def shutdown(self):
+        self.stop.set()
+        self._drain_queue(self.dl_queue)
+        self._drain_queue(self.proc_queue)
+        for _ in range(self.config.download_workers + 2):
+            try:
+                self.dl_queue.put(None)
+            except:
+                pass
+        for _ in range(self.config.process_workers + 2):
+            try:
+                self.proc_queue.put(None)
+            except:
+                pass
+        for t in self._workers:
+            t.join(timeout=3.0)
+        self._workers.clear()
+        self.cache.clear()
+    
+    def _drain_queue(self, q: Queue):
+        try:
+            while True:
+                q.get_nowait()
+        except Empty:
+            pass
+
+
+# ═══════════════════════════════════════════════════════════════
+# COLLECTOR & DOWNLOADER
+# ═══════════════════════════════════════════════════════════════
+
+class Collector:
+    def __init__(self, driver, url: str, config: AppConfig, callback: Callable = None):
+        self.driver = driver
+        self.url = url
+        self.config = config
+        self.cb = callback or (lambda *a: None)
+        self.site = detect_site(url)
+    
+    def log(self, msg: str):
+        self.cb("log", msg)
+    
+    def scroll(self):
+        for i in range(self.config.scrolls):
+            try:
+                self.driver.execute_script(
+                    f"window.scrollTo(0, document.body.scrollHeight * {(i+1)/self.config.scrolls});"
+                )
+                time.sleep(self.config.pause)
+            except:
+                pass
+    
+    def extract(self) -> List[str]:
+        found = []
+        
+        # Специальная обработка для Mobile.de
+        if self.site == "mobile_de":
+            try:
+                gallery_imgs = self.driver.find_elements(
+                    By.CSS_SELECTOR, 
+                    "[class*='gallery'] img, [class*='image-gallery'] img, [data-testid*='image'] img, img[src*='images.mobile.de']"
+                )
+                for img in gallery_imgs:
+                    for attr in ("src", "data-src", "data-lazy-src", "srcset"):
+                        val = img.get_attribute(attr)
+                        if val and "images.mobile.de" in val.lower():
+                            if "srcset" in attr:
+                                for p in val.split(","):
+                                    url = p.strip().split()[0]
+                                    if url:
+                                        found.append(url)
+                            else:
+                                found.append(val)
+                
+                try:
+                    scripts = self.driver.find_elements(By.TAG_NAME, "script")
+                    for script in scripts:
+                        content = script.get_attribute("innerHTML") or ""
+                        if "images.mobile.de" in content:
+                            urls = re.findall(r'https://[^"\'>\s]+images\.mobile\.de[^"\'>\s]+\.(?:jpg|jpeg|png|webp)', content, re.I)
+                            found.extend(urls)
+                except:
+                    pass
+            except Exception as e:
+                self.cb("log", f"⚠️ Mobile.de extraction error: {str(e)[:50]}")
+        
+        # Специальная обработка для Autoplius
+        if self.site == "autoplius":
+            try:
+                self.cb("log", "🔍 Autoplius: поиск изображений...")
+                
+                # КРИТИЧЕСКИ ВАЖНО: Ждем загрузки JavaScript переменной mediaGalleryItems
+                self.cb("log", "  ⏳ Ожидание загрузки JavaScript...")
+                
+                # Явное ожидание появления mediaGalleryItems (до 15 секунд)
+                try:
+                    WebDriverWait(self.driver, 15).until(
+                        lambda d: d.execute_script("return typeof mediaGalleryItems !== 'undefined';")
+                    )
+                    self.cb("log", "  ✅ JavaScript загружен")
+                except TimeoutException:
+                    self.cb("log", "  ⚠️ Таймаут ожидания JavaScript (15 сек)")
+                
+                # Дополнительная задержка для полной загрузки
+                time.sleep(1)
+                
+                # Прокручиваем к галерее чтобы активировать lazy loading
+                try:
+                    gallery_elem = self.driver.find_element(
+                        By.CSS_SELECTOR, 
+                        ".photo-gallery, .announcement-media, .media-gallery-wrapper, [class*='gallery']"
+                    )
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", 
+                        gallery_elem
+                    )
+                    time.sleep(1)
+                except:
+                    # Если галерею не нашли, просто прокручиваем вниз
+                    self.driver.execute_script("window.scrollTo(0, 500);")
+                    time.sleep(1)
+                
+                # Способ 1 (ПРИОРИТЕТНЫЙ): Поиск переменной mediaGalleryItems в JavaScript
+                try:
+                    js_gallery_items = self.driver.execute_script(r"""
+                        if (typeof mediaGalleryItems !== 'undefined' && Array.isArray(mediaGalleryItems)) {
+                            console.log('mediaGalleryItems found:', mediaGalleryItems.length);
+                            return mediaGalleryItems.map(function(item) {
+                                return item.url || item.src || null;
+                            }).filter(function(url) {
+                                return url !== null;
+                            });
+                        }
+                        console.log('mediaGalleryItems not found');
+                        return null;
+                    """)
+                    
+                    if js_gallery_items:
+                        found.extend(js_gallery_items)
+                        self.cb("log", f"  ✅ mediaGalleryItems: {len(js_gallery_items)} фото")
+                except Exception as e:
+                    self.cb("log", f"  ⚠️ mediaGalleryItems ошибка: {str(e)[:50]}")
+                
+                # Способ 2: Поиск в скриптах - переменная mediaGalleryItems (fallback)
+                if len(found) < 5:  # Если нашли мало, пробуем еще
+                    try:
+                        scripts = self.driver.find_elements(By.TAG_NAME, "script")
+                        for script in scripts:
+                            content = script.get_attribute("innerHTML") or ""
+                            if "mediaGalleryItems" in content and "var mediaGalleryItems" in content:
+                                # Извлекаем массив mediaGalleryItems
+                                match = re.search(
+                                    r'var\s+mediaGalleryItems\s*=\s*(\[.*?\]);',
+                                    content,
+                                    re.DOTALL
+                                )
+                                if match:
+                                    try:
+                                        # Парсим JSON
+                                        json_str = match.group(1)
+                                        # Убираем обратные слеши перед слешами
+                                        json_str = json_str.replace(r'\/', '/')
+                                        items = json.loads(json_str)
+                                        for item in items:
+                                            if isinstance(item, dict):
+                                                url = item.get('url') or item.get('src')
+                                                if url:
+                                                    found.append(url)
+                                        if items:
+                                            self.cb("log", f"  ✅ mediaGalleryItems (regex): {len(items)} фото")
+                                            break
+                                    except Exception as e:
+                                        self.cb("log", f"  ⚠️ JSON parse error: {str(e)[:40]}")
+                    except Exception as e:
+                        self.cb("log", f"  ⚠️ Парсинг скриптов: {str(e)[:40]}")
+                
+                # Способ 3: Извлечение URL из style="background-image: url(...)"
+                if len(found) < 5:
+                    try:
+                        thumbnails = self.driver.find_elements(
+                            By.CSS_SELECTOR, 
+                            ".thumbnail[style*='background-image'], [style*='background-image'][data-index]"
+                        )
+                        for thumb in thumbnails:
+                            style = thumb.get_attribute("style")
+                            if style and "background-image" in style:
+                                # Извлекаем URL из background-image: url('...')
+                                match = re.search(r"url\(['\"]?(.*?)['\"]?\)", style)
+                                if match:
+                                    url = match.group(1)
+                                    found.append(url)
+                        if thumbnails:
+                            self.cb("log", f"  📷 background-image: {len(thumbnails)} превью")
+                    except:
+                        pass
+                
+                # Способ 4: Галерея изображений (миниатюры) - ТОЛЬКО если нашли мало
+                if len(found) < 5:
+                    gallery_selectors = [
+                        ".media-gallery-thumbnails img",
+                        ".thumbnail img.lazy-img",
+                        ".photo-gallery img",
+                        ".announcement-media img", 
+                        ".media-block img",
+                        ".gallery img",
+                        "img[src*='autoplius-img']",
+                        "img[data-src*='autoplius-img']",
+                    ]
+                    
+                    for selector in gallery_selectors:
+                        try:
+                            imgs = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                            for img in imgs:
+                                for attr in ("src", "data-src", "data-lazy", "data-original"):
+                                    val = img.get_attribute(attr)
+                                    if val and "autoplius" in val.lower() and not val.startswith("data:"):
+                                        found.append(val)
+                        except:
+                            continue
+                
+                # Способ 5: JavaScript поиск всех изображений - ПОСЛЕДНИЙ fallback
+                if len(found) < 5:
+                    try:
+                        js_urls = self.driver.execute_script(r"""
+                            var urls = [];
+                            
+                            // Все img теги с реальными URL (не data:image)
+                            document.querySelectorAll('img').forEach(function(img) {
+                                ['src', 'data-src', 'data-lazy', 'data-original', 'data-full'].forEach(function(attr) {
+                                    var val = img.getAttribute(attr);
+                                    if (val && val.indexOf('autoplius') !== -1 && !val.startsWith('data:')) {
+                                        urls.push(val);
+                                    }
+                                });
+                            });
+                            
+                            // Ссылки на изображения
+                            document.querySelectorAll('a[href*=".jpg"], a[href*=".jpeg"]').forEach(function(a) {
+                                var href = a.getAttribute('href');
+                                if (href && href.indexOf('autoplius') !== -1) {
+                                    urls.push(href);
+                                }
+                            });
+                            
+                            // background-image из style
+                            document.querySelectorAll('[style*="background-image"]').forEach(function(el) {
+                                var style = el.getAttribute('style');
+                                if (style) {
+                                    var match = style.match(/url\(['"']?(.*?)['"']?\)/);
+                                    if (match && match[1] && match[1].indexOf('autoplius') !== -1) {
+                                        urls.push(match[1]);
+                                    }
+                                }
+                            });
+                            
+                            return urls;
+                        """)
+                        
+                        if js_urls:
+                            found.extend(js_urls)
+                            self.cb("log", f"  📷 JS поиск: {len(js_urls)}")
+                    except:
+                        pass
+                
+                # Способ 6: Поиск в скриптах (все URL изображений) - совсем последний fallback
+                if len(found) < 5:
+                    try:
+                        scripts = self.driver.find_elements(By.TAG_NAME, "script")
+                        for script in scripts:
+                            content = script.get_attribute("innerHTML") or ""
+                            if "autoplius-img" in content:
+                                # Ищем URL изображений
+                                urls = re.findall(
+                                    r'https?://[^"\'<>\s]+autoplius-img[^"\'<>\s]+\.(?:jpg|jpeg|png|webp)',
+                                    content, re.I
+                                )
+                                found.extend(urls)
+                    except:
+                        pass
+                
+                self.cb("log", f"  📷 Autoplius итого: {len(found)} URL")
+                
+            except Exception as e:
+                self.cb("log", f"⚠️ Autoplius extraction error: {str(e)[:50]}")
+        
+        # Специальная обработка для Openlane.eu
+        if self.site == "openlane":
+            try:
+                self.cb("log", "🔍 Openlane: поиск изображений...")
+                
+                # Ждем загрузки галереи
+                try:
+                    WebDriverWait(self.driver, 10).until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "[class*='Gallery'] img, [class*='gallery'] img, img[src*='images.openlane.eu']"))
+                    )
+                    self.cb("log", "  ✅ Галерея загружена")
+                except TimeoutException:
+                    self.cb("log", "  ⚠️ Таймаут ожидания галереи")
+                
+                time.sleep(1)  # Дополнительная задержка для React
+                
+                # Способ 1: Поиск изображений в галерее
+                try:
+                    gallery_imgs = self.driver.find_elements(
+                        By.CSS_SELECTOR, 
+                        "[class*='Gallery'] img, [class*='gallery'] img, img[src*='images.openlane.eu']"
+                    )
+                    for img in gallery_imgs:
+                        src = img.get_attribute("src")
+                        if src and "images.openlane.eu" in src and not src.startswith("data:"):
+                            found.append(src)
+                    
+                    if gallery_imgs:
+                        self.cb("log", f"  ✅ Gallery images: {len(gallery_imgs)}")
+                except Exception as e:
+                    self.cb("log", f"  ⚠️ Gallery error: {str(e)[:40]}")
+                
+                # Способ 2: JavaScript поиск всех изображений openlane
+                if len(found) < 5:
+                    try:
+                        js_urls = self.driver.execute_script(r"""
+                            var urls = [];
+                            
+                            // Все img теги с src содержащим images.openlane.eu
+                            document.querySelectorAll('img').forEach(function(img) {
+                                var src = img.getAttribute('src');
+                                if (src && src.indexOf('images.openlane.eu') !== -1 && !src.startsWith('data:')) {
+                                    urls.push(src);
+                                }
+                            });
+                            
+                            // Ищем в атрибутах data-*
+                            document.querySelectorAll('[data-src*="openlane"], [data-image*="openlane"]').forEach(function(el) {
+                                ['data-src', 'data-image', 'data-original'].forEach(function(attr) {
+                                    var val = el.getAttribute(attr);
+                                    if (val && val.indexOf('images.openlane.eu') !== -1) {
+                                        urls.push(val);
+                                    }
+                                });
+                            });
+                            
+                            return urls;
+                        """)
+                        
+                        if js_urls:
+                            found.extend(js_urls)
+                            self.cb("log", f"  ✅ JS поиск: {len(js_urls)}")
+                    except:
+                        pass
+                
+                # Способ 3: Поиск в GalleryFullscreen и GalleryMini классах
+                if len(found) < 5:
+                    try:
+                        specific_imgs = self.driver.find_elements(
+                            By.CSS_SELECTOR,
+                            "[class*='GalleryFullscreen'] img, [class*='GalleryMini'] img, [class*='Thumbnail'] img"
+                        )
+                        for img in specific_imgs:
+                            src = img.get_attribute("src")
+                            if src and "images.openlane.eu" in src:
+                                found.append(src)
+                        
+                        if specific_imgs:
+                            self.cb("log", f"  ✅ Fullscreen/Mini gallery: {len(specific_imgs)}")
+                    except:
+                        pass
+                
+                # Способ 4: Поиск в скриптах
+                if len(found) < 5:
+                    try:
+                        scripts = self.driver.find_elements(By.TAG_NAME, "script")
+                        for script in scripts:
+                            content = script.get_attribute("innerHTML") or ""
+                            if "images.openlane.eu" in content:
+                                # Ищем URL изображений
+                                urls = re.findall(
+                                    r'https://images\.openlane\.eu/[^\"\'\s<>]+\.(?:jpg|jpeg|png|webp)',
+                                    content, re.I
+                                )
+                                found.extend(urls)
+                                if urls:
+                                    self.cb("log", f"  ✅ Scripts: {len(urls)}")
+                    except:
+                        pass
+                
+                # Способ 5: Атрибут images у галереи (React компонент)
+                if len(found) < 5:
+                    try:
+                        gallery_elem = self.driver.find_element(
+                            By.CSS_SELECTOR, "[data-testid='gallery'], [class*='gallery'][images]"
+                        )
+                        images_attr = gallery_elem.get_attribute("images")
+                        if images_attr and "object Object" in images_attr:
+                            # Это React объект, пробуем получить через JS
+                            js_images = self.driver.execute_script("""
+                                var gallery = document.querySelector('[data-testid="gallery"], [class*="gallery"]');
+                                if (gallery && gallery.__reactFiber$) {
+                                    // Попробуем получить props
+                                    try {
+                                        var fiber = gallery.__reactFiber$;
+                                        if (fiber && fiber.memoizedProps && fiber.memoizedProps.images) {
+                                            return fiber.memoizedProps.images.map(function(img) {
+                                                return img.src || img.url || '';
+                                            }).filter(function(url) { return url; });
+                                        }
+                                    } catch(e) {}
+                                }
+                                return [];
+                            """)
+                            if js_images:
+                                found.extend(js_images)
+                                self.cb("log", f"  ✅ React props: {len(js_images)}")
+                    except:
+                        pass
+                
+                self.cb("log", f"  📷 Openlane итого: {len(found)} URL")
+                
+            except Exception as e:
+                self.cb("log", f"⚠️ Openlane extraction error: {str(e)[:50]}")
+        
+        # Специальная обработка для AutoScout24 — берём ТОЛЬКО галерею объявления
+        if self.site == "autoscout24":
+            try:
+                self.cb("log", "🔍 AutoScout24: галерея объявления...")
+                js_urls = self.driver.execute_script(r"""
+                    var urls = [];
+                    var sel = "[class*='image-gallery'] img, [class*='ImageGallery'] img, " +
+                              "[data-testid*='gallery'] img, [class*='Gallery'] img, " +
+                              "[class*='stage'] img, picture source";
+                    document.querySelectorAll(sel).forEach(function(el) {
+                        // пропускаем всё, что внутри блоков рекомендаций/похожих объявлений
+                        if (el.closest("[class*='similar'],[class*='Similar'],[class*='recommend'],[class*='Recommend'],[class*='related'],[class*='listing-list'],footer,header,nav")) return;
+                        ['src','data-src','data-lazy-src'].forEach(function(a) {
+                            var v = el.getAttribute(a);
+                            if (v && v.indexOf('autoscout24') !== -1 && v.indexOf('data:') !== 0) urls.push(v);
+                        });
+                        var ss = el.getAttribute('srcset');
+                        if (ss) {
+                            // из srcset берём САМЫЙ КРУПНЫЙ вариант (последний)
+                            var parts = ss.split(',');
+                            var last = parts[parts.length-1].trim().split(' ')[0];
+                            if (last && last.indexOf('autoscout24') !== -1) urls.push(last);
+                        }
+                    });
+                    return urls;
+                """)
+                if js_urls:
+                    found.extend(js_urls)
+                    self.cb("log", f"  ✅ Галерея: {len(js_urls)} фото")
+            except Exception as e:
+                self.cb("log", f"⚠️ AutoScout24 extraction error: {str(e)[:50]}")
+        
+        # Специальная обработка для Otomoto — только галерея объявления
+        if self.site == "otomoto":
+            try:
+                self.cb("log", "🔍 Otomoto: галерея объявления...")
+                js_urls = self.driver.execute_script(r"""
+                    var urls = [];
+                    var sel = "[data-testid='photo-gallery'] img, [data-testid*='gallery'] img, " +
+                              "[class*='photo-gallery'] img, [class*='gallery'] img, " +
+                              "[class*='swiper'] img, [class*='slider'] img";
+                    document.querySelectorAll(sel).forEach(function(img) {
+                        if (img.closest("[class*='similar'],[class*='recommend'],[class*='related'],[data-testid*='recommend'],footer,header,nav,aside")) return;
+                        ['src','data-src','data-lazy'].forEach(function(a) {
+                            var v = img.getAttribute(a);
+                            if (v && v.indexOf('olxcdn') !== -1 && v.indexOf('data:') !== 0) urls.push(v);
+                        });
+                        var ss = img.getAttribute('srcset');
+                        if (ss) {
+                            var parts = ss.split(',');
+                            var last = parts[parts.length-1].trim().split(' ')[0];
+                            if (last) urls.push(last);
+                        }
+                    });
+                    return urls;
+                """)
+                if js_urls:
+                    found.extend(js_urls)
+                    self.cb("log", f"  ✅ Галерея: {len(js_urls)} фото")
+                
+                # Fallback: JSON __NEXT_DATA__ / скрипты содержат полный список фото объявления
+                if len(found) < 5:
+                    for script in self.driver.find_elements(By.TAG_NAME, "script"):
+                        content = script.get_attribute("innerHTML") or ""
+                        if "apollo.olxcdn.com" in content:
+                            urls = re.findall(r'https?://[^\s"\'\\<>]+apollo\.olxcdn\.com[^\s"\'\\<>]+', content)
+                            found.extend(u.replace(r'\/', '/') for u in urls)
+                            if urls:
+                                self.cb("log", f"  ✅ Скрипты: {len(urls)}")
+                                break
+            except Exception as e:
+                self.cb("log", f"⚠️ Otomoto extraction error: {str(e)[:50]}")
+        
+        # ── ОБЩИЙ СБОР — ТОЛЬКО ЕСЛИ ГАЛЕРЕЯ НЕ ДАЛА РЕЗУЛЬТАТА ──
+        # Раньше этот блок выполнялся ВСЕГДА и тянул все <img> страницы и все URL
+        # из скриптов: похожие объявления, логотипы дилеров, баннеры. Это и были "лишние фото".
+        if len(found) < 5:
+            self.cb("log", "⚠️ Галерея дала мало фото — общий сбор (fallback)")
+            try:
+                for img in self.driver.find_elements(By.TAG_NAME, "img"):
+                    for attr in ("src", "data-src", "data-lazy", "srcset", "data-original", "data-lazy-src"):
+                        val = img.get_attribute(attr)
+                        if val:
+                            if "srcset" in attr:
+                                # берём самый крупный вариант, а не самый мелкий
+                                parts = [p.strip().split()[0] for p in val.split(",") if p.strip()]
+                                if parts:
+                                    found.append(parts[-1])
+                            else:
+                                found.append(val)
+            except:
+                pass
+            
+            # Поиск в скриптах — тоже только как последний fallback
+            if len(found) < 5:
+                try:
+                    for script in self.driver.find_elements(By.TAG_NAME, "script"):
+                        content = script.get_attribute("innerHTML") or ""
+                        if len(content) > 100:
+                            urls = re.findall(r'https?://[^\s"\']+\.(?:jpg|jpeg|png|webp)', content)
+                            found.extend(urls)
+                except:
+                    pass
+        
+        return found
+    
+    def collect(self) -> List[str]:
+            self.log("🔍 Сбор изображений...")
+            close_cookies(self.driver)
+            time.sleep(0.5)
+            self.scroll()
+            raw = self.extract()
+            self.log(f"📊 Найдено: {len(raw)}")
+            
+            # Фильтрация data:image СРАЗУ
+            real_urls = [url for url in raw if not url.startswith("data:")]
+            
+            # Отладка: показываем первые 5 найденных РЕАЛЬНЫХ URL
+            if real_urls:
+                self.log(f"🔍 Примеры найденных URL (первые 5):")
+                for i, url in enumerate(real_urls[:5]):
+                    self.log(f"  {i+1}. {url[:100]}")
+            else:
+                self.log(f"⚠️ Все {len(raw)} URL - это data:image (base64), реальных URL не найдено!")
+            
+            # Для известных сайтов оставляем ТОЛЬКО фото с CDN объявлений —
+            # отсекает логотипы, баннеры и картинки со сторонних доменов
+            cdn_whitelist = SITE_IMAGE_CDN.get(self.site)
+            
+            result, seen = [], set()
+            filtered_count = 0
+            for url in real_urls:  # Используем уже отфильтрованный список
+                norm = normalize_url(url, self.url)
+                if not norm:
+                    filtered_count += 1
+                    continue
+                if is_service_image(norm):
+                    filtered_count += 1
+                    continue
+                if cdn_whitelist and not any(d in norm.lower() for d in cdn_whitelist):
+                    filtered_count += 1
+                    continue
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                result.append(norm)
+            
+            if filtered_count > 0:
+                self.log(f"⚠️ Отфильтровано: {filtered_count} URL")
+            
+            self.log(f"✅ После фильтрации: {len(result)}")
+            
+            # Выводим первые 3 URL для отладки
+            if result and len(result) > 0:
+                self.log(f"🔗 Финальные URL (первые 3):")
+                for i, url in enumerate(result[:3]):
+                    self.log(f"  {i+1}. {url[:80]}...")
+            
+            return result
+
+
+class Downloader:
+    def __init__(self, config: AppConfig, callback: Callable = None, demo_mode: bool = False):
+        self.config = config
+        self.cb = callback or (lambda *a: None)
+        self.demo_mode = demo_mode
+        self.pipeline = Pipeline(config, callback)
+        self.stats = DownloadStats()
+    
+    def download(self, urls: List[str], folder: str) -> int:
+        max_photos = 10 if self.demo_mode else 0
+        saved = self.pipeline.run(urls, folder, max_photos)
+        self.stats = self.pipeline.stats
+        return saved
+    
+    def stop(self):
+        self.pipeline.shutdown()
+
+
+# ═══════════════════════════════════════════════════════════════
+# KEYBOARD - ИСПРАВЛЕНО ДЛЯ ЛЮБОЙ РАСКЛАДКИ
+# ═══════════════════════════════════════════════════════════════
+
+# ═══════════════════════════════════════════════════════════════
+# ВСПЛЫВАЮЩИЕ ПОДСКАЗКИ (наведи мышку — получи объяснение)
+# ═══════════════════════════════════════════════════════════════
+
+try:
+    from CTkToolTip import CTkToolTip as _CTkToolTip
+    def add_tip(widget, text: str):
+        try:
+            _CTkToolTip(widget, message=text, delay=0.35, corner_radius=10,
+                        bg_color=PALETTE["card_inner"], text_color=PALETTE["text"],
+                        font=("Segoe UI", 12), wraplength=280)
+        except Exception:
+            pass
+except ImportError:
+    def add_tip(widget, text: str):
+        pass
+
+
+
+# ═══════════════════════════════════════════════════════════════
+# ЗАСТАВКА (фон fon.webp) — показывается при запуске любой версии
+# ═══════════════════════════════════════════════════════════════
+
+def load_background_image(size=(560, 380)):
+    """Ищет fon.webp / fon.png / fon.jpg рядом с программой или внутри сборки"""
+    try:
+        for ext in (".webp", ".png", ".jpg", ".jpeg", ".bmp"):
+            path = find_resource(f"fon{ext}")
+            if path.exists():
+                img = Image.open(str(path)).convert("RGB")
+                tw, th = size
+                ratio = max(tw / img.width, th / img.height)
+                img = img.resize((int(img.width * ratio) + 1, int(img.height * ratio) + 1), Image.LANCZOS)
+                l, t = (img.width - tw) // 2, (img.height - th) // 2
+                img = img.crop((l, t, l + tw, t + th))
+                logger.info(f"Фон загружен: {path.name}")
+                return img
+        logger.info("Фон fon.webp не найден")
+    except Exception as e:
+        logger.warning(f"Ошибка загрузки фона: {e}")
+    return None
+
+
+class SplashScreen(ctk.CTkToplevel):
+    """Красивая заставка с фоновой картинкой на 2 секунды"""
+    def __init__(self, master=None, duration=2000):
+        super().__init__(master)
+        W, H = 560, 380
+        self.overrideredirect(True)
+        x = (self.winfo_screenwidth() - W) // 2
+        y = (self.winfo_screenheight() - H) // 2
+        self.geometry(f"{W}x{H}+{x}+{y}")
+        self.configure(fg_color=PALETTE["bg"])
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        bg = load_background_image((W, H))
+        if bg is not None:
+            from PIL import ImageEnhance
+            bg = ImageEnhance.Brightness(bg).enhance(0.55)  # притемняем под текст
+            self._img = ctk.CTkImage(light_image=bg, dark_image=bg, size=(W, H))
+            ctk.CTkLabel(self, text="", image=self._img).place(x=0, y=0)
+
+        ctk.CTkLabel(self, text="PHOTO GRABBER",
+                     font=ctk.CTkFont(family="Segoe UI", size=32, weight="bold"),
+                     text_color="#FFFFFF", fg_color="transparent").place(relx=0.5, rely=0.42, anchor="center")
+        ctk.CTkLabel(self, text=f"PRO AI   ·   v{VERSION}",
+                     font=ctk.CTkFont(family="Segoe UI", size=14),
+                     text_color=PALETTE["gold"], fg_color="transparent").place(relx=0.5, rely=0.53, anchor="center")
+        ctk.CTkLabel(self, text="Загрузка...",
+                     font=ctk.CTkFont(family="Segoe UI", size=11),
+                     text_color="#D8DCE6", fg_color="transparent").place(relx=0.5, rely=0.88, anchor="center")
+
+        self.after(duration, self._close)
+
+    def _close(self):
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+# ═══════════════════════════════════════════════════════════════
+# ОБНОВЛЕНИЯ
+# ═══════════════════════════════════════════════════════════════
+
+def version_tuple(v: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", v or "")[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
+def fetch_update_info() -> Optional[dict]:
+    """Читает version.json из репозитория. Возвращает данные о новой версии или None."""
+    r = requests.get(VERSION_URL, timeout=8, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+    r.raise_for_status()
+    data = r.json()
+    latest = str(data.get("version", "")).strip()
+    if not latest or version_tuple(latest) <= version_tuple(VERSION):
+        return None
+    url = data.get("setup_free") if EDITION == "free" else data.get("setup")
+    return {"version": latest, "notes": str(data.get("notes", "")).strip(),
+            "date": str(data.get("date", "")), "url": url or ""}
+
+
+def download_file(url: str, dest: Path, progress: Callable[[float], None], stop: Event) -> None:
+    """Качает файл во временный .part и только потом переименовывает — обрыв не оставит битый установщик"""
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    with requests.get(url, stream=True, timeout=30, headers={"User-Agent": USER_AGENT}) as r:
+        r.raise_for_status()
+        total = int(r.headers.get("Content-Length", 0))
+        done = 0
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(256 * 1024):
+                if stop.is_set():
+                    raise RuntimeError("Отменено")
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    progress(done / total)
+    if total and done != total:
+        raise RuntimeError("Файл скачан не полностью")
+    os.replace(tmp, dest)
+
+
+def run_installer_and_exit(setup_path: Path) -> None:
+    """Запускает установщик в тихом режиме и закрывает программу.
+    Установщик сам запустит новую версию после установки."""
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    subprocess.Popen([str(setup_path), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                     creationflags=flags, close_fds=True)
+    os._exit(0)
+
+
+class Dialog(ctk.CTkToplevel):
+    """Своё модальное окно в стиле программы, по центру главного окна"""
+    def __init__(self, master, title: str, width: int, height: int):
+        super().__init__(master)
+        self.title(title)
+        self.configure(fg_color=PALETTE["bg"])
+        self.resizable(False, False)
+        try:
+            master.update_idletasks()
+            x = master.winfo_rootx() + (master.winfo_width() - width) // 2
+            y = master.winfo_rooty() + (master.winfo_height() - height) // 2
+            self.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
+        except Exception:
+            self.geometry(f"{width}x{height}")
+        self.transient(master)
+        self.after(120, self._grab)
+        self.after(250, self._icon)
+        self.card = ctk.CTkFrame(self, corner_radius=16, fg_color=PALETTE["card"],
+                                 border_width=1, border_color=PALETTE["border"])
+        self.card.pack(fill="both", expand=True, padx=14, pady=14)
+
+    def _grab(self):
+        try:
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+        except Exception:
+            pass
+
+    def _icon(self):
+        try:
+            icon = find_resource(ICON_NAME)
+            if icon.exists() and sys.platform == "win32":
+                self.iconbitmap(str(icon))
+        except Exception:
+            pass
+
+
+class FolderDialog(Dialog):
+    """Первый запуск: человек сам выбирает, куда складывать объявления"""
+    def __init__(self, master, current: str, on_done: Callable[[str], None]):
+        super().__init__(master, "Папка для объявлений", 560, 330)
+        self.on_done = on_done
+        self.path = current
+        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
+        ctk.CTkLabel(self.card, text="Куда сохранять объявления?", font=F(19, "bold"),
+                     text_color=PALETTE["text"]).pack(anchor="w", padx=22, pady=(20, 4))
+        ctk.CTkLabel(self.card, justify="left", font=F(12), text_color=PALETTE["text_dim"],
+                     text="В этой папке программа создаёт папку с датой, а в ней —\n"
+                          "отдельную папку на каждое объявление: фото и файлы с данными авто.",
+                     ).pack(anchor="w", padx=22)
+        box = ctk.CTkFrame(self.card, corner_radius=10, fg_color=PALETTE["card_inner"],
+                           border_width=1, border_color=PALETTE["border"])
+        box.pack(fill="x", padx=22, pady=(16, 6))
+        self.path_lbl = ctk.CTkLabel(box, text=self.path, font=ctk.CTkFont(family="Consolas", size=12),
+                                     text_color=PALETTE["gold"], anchor="w", wraplength=470, justify="left")
+        self.path_lbl.pack(fill="x", padx=12, pady=10)
+        self.err = ctk.CTkLabel(self.card, text="", font=F(11), text_color=PALETTE["danger"])
+        self.err.pack(anchor="w", padx=22)
+        row = ctk.CTkFrame(self.card, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=(6, 20), side="bottom")
+        ctk.CTkButton(row, text="Выбрать другую папку…", height=42, corner_radius=10, font=F(13),
+                      fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                      hover_color=PALETTE["card_inner"], text_color=PALETTE["text"],
+                      command=self._pick).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkButton(row, text="Сохранять сюда", height=42, corner_radius=10, font=F(13, "bold"),
+                      fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"], text_color="#14161C",
+                      command=self._ok).pack(side="right", fill="x", expand=True, padx=(8, 0))
+        self.protocol("WM_DELETE_WINDOW", self._ok)
+
+    def _pick(self):
+        f = filedialog.askdirectory(parent=self, initialdir=self.path if Path(self.path).exists() else str(Path.home()),
+                                    title="Папка для объявлений")
+        if f:
+            self.path = str(Path(f))
+            self.path_lbl.configure(text=self.path)
+            self.err.configure(text="")
+
+    def _ok(self):
+        problem = check_folder_writable(self.path)
+        if problem:
+            self.err.configure(text=problem)
+            return
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+        self.on_done(self.path)
+
+
+def check_folder_writable(path: str) -> str:
+    """Пустая строка — в папку можно писать. Иначе — текст, что не так."""
+    try:
+        p = Path(path)
+        p.mkdir(parents=True, exist_ok=True)
+        probe = p / ".photograbber_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return ""
+    except Exception as e:
+        return f"В эту папку нельзя записать ({type(e).__name__}). Выберите другую."
+
+
+class UpdateDialog(Dialog):
+    """«Есть обновление»: что нового, кнопка обновить, прогресс скачивания"""
+    def __init__(self, master, info: dict):
+        super().__init__(master, "Обновление", 560, 420)
+        self.info = info
+        self.app = master
+        self.stop = Event()
+        self.busy = False
+        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
+        ctk.CTkLabel(self.card, text=f"Доступна версия {info['version']}", font=F(19, "bold"),
+                     text_color=PALETTE["text"]).pack(anchor="w", padx=22, pady=(20, 2))
+        ctk.CTkLabel(self.card, text=f"У вас установлена {VERSION}", font=F(12),
+                     text_color=PALETTE["text_dim"]).pack(anchor="w", padx=22)
+        notes = ctk.CTkTextbox(self.card, height=170, corner_radius=10, font=F(12), wrap="word",
+                               fg_color=PALETTE["log_bg"], text_color=PALETTE["log_text"],
+                               border_width=1, border_color=PALETTE["border"])
+        notes.pack(fill="both", expand=True, padx=22, pady=(14, 8))
+        notes.insert("1.0", info.get("notes") or "Исправления и улучшения.")
+        notes.configure(state="disabled")
+        self.status = ctk.CTkLabel(self.card, text="", font=F(11), text_color=PALETTE["text_dim"], anchor="w")
+        self.status.pack(fill="x", padx=22)
+        self.bar = ctk.CTkProgressBar(self.card, height=6, corner_radius=3,
+                                      progress_color=PALETTE["gold"], fg_color=PALETTE["card_inner"])
+        self.bar.set(0)
+        row = ctk.CTkFrame(self.card, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=(8, 20), side="bottom")
+        self.later = ctk.CTkButton(row, text="Позже", height=42, width=120, corner_radius=10, font=F(13),
+                                   fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                                   hover_color=PALETTE["card_inner"], text_color=PALETTE["text"],
+                                   command=self._close)
+        self.later.pack(side="left")
+        self.go = ctk.CTkButton(row, text="Обновить сейчас" if INSTALLED else "Открыть страницу загрузки",
+                                height=42, corner_radius=10, font=F(13, "bold"),
+                                fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"],
+                                text_color="#14161C", command=self._update)
+        self.go.pack(side="right", fill="x", expand=True, padx=(12, 0))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _close(self):
+        self.stop.set()
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+    def _update(self):
+        if self.busy:
+            return
+        if not INSTALLED or not self.info.get("url"):
+            import webbrowser
+            webbrowser.open(RELEASES_URL)
+            self._close()
+            return
+        if self.app.worker and self.app.worker.is_alive():
+            self.status.configure(text="Сначала дождитесь окончания загрузки фото или нажмите «Стоп».",
+                                  text_color=PALETTE["danger"])
+            return
+        self.busy = True
+        self.go.configure(state="disabled", text="Скачиваю…")
+        self.bar.pack(fill="x", padx=22, pady=(4, 0), before=self.status)
+        self.status.configure(text="Скачивание обновления…", text_color=PALETTE["text_dim"])
+        self._progress = 0.0
+        self._result = None
+        dest = Path(os.environ.get("TEMP", str(APP_DATA_DIR))) / f"PhotoGrabber-Setup-{self.info['version']}.exe"
+
+        def work():
+            try:
+                download_file(self.info["url"], dest, lambda v: setattr(self, "_progress", v), self.stop)
+                self._result = ("ok", dest)
+            except Exception as e:
+                self._result = ("error", str(e))
+        Thread(target=work, daemon=True).start()
+        self._poll()
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        self.bar.set(self._progress)
+        if self._result is None:
+            self.status.configure(text=f"Скачивание обновления… {self._progress:.0%}")
+            self.after(150, self._poll)
+            return
+        kind, payload = self._result
+        if kind == "ok":
+            self.status.configure(text="Устанавливаю, программа перезапустится…")
+            self.update_idletasks()
+            self.after(400, lambda: run_installer_and_exit(payload))
+        else:
+            self.busy = False
+            self.go.configure(state="normal", text="Повторить")
+            self.status.configure(text=f"Не получилось скачать: {payload[:70]}", text_color=PALETTE["danger"])
+
+
+class Keyboard:
+    """Горячие клавиши для любой раскладки через keycode"""
+    
+    # Физические коды клавиш (одинаковые для любой раскладки)
+    # Windows keycodes
+    KEY_A = 65
+    KEY_C = 67
+    KEY_V = 86
+    KEY_X = 88
+    KEY_Z = 90
+    
+    @staticmethod
+    def setup(widget):
+        inner = None
+        if hasattr(widget, '_entry'):
+            inner = widget._entry
+        elif hasattr(widget, '_textbox'):
+            inner = widget._textbox
+        elif isinstance(widget, (tk.Entry, tk.Text)):
+            inner = widget
+        if not inner:
+            return
+        
+        def handle_hotkey(event):
+            # Проверяем что Ctrl нажат
+            # state & 0x4 = Control на Windows/Linux
+            # state & 0x8 = Control на некоторых системах
+            ctrl_pressed = event.state & 0x4 or event.state & 0x8
+            
+            if not ctrl_pressed:
+                return
+            
+            keycode = event.keycode
+            
+            # Ctrl+A - выделить всё
+            if keycode == Keyboard.KEY_A:
+                if isinstance(inner, tk.Entry):
+                    inner.select_range(0, tk.END)
+                    inner.icursor(tk.END)
+                else:
+                    inner.tag_add(tk.SEL, "1.0", tk.END + "-1c")
+                    inner.mark_set(tk.INSERT, tk.END)
+                return "break"
+            
+            # Ctrl+C - копировать
+            elif keycode == Keyboard.KEY_C:
+                try:
+                    inner.event_generate("<<Copy>>")
+                except:
+                    pass
+                return "break"
+            
+            # Ctrl+V - вставить
+            elif keycode == Keyboard.KEY_V:
+                try:
+                    inner.event_generate("<<Paste>>")
+                except:
+                    pass
+                return "break"
+            
+            # Ctrl+X - вырезать
+            elif keycode == Keyboard.KEY_X:
+                try:
+                    inner.event_generate("<<Cut>>")
+                except:
+                    pass
+                return "break"
+            
+            # Ctrl+Z - отменить
+            elif keycode == Keyboard.KEY_Z:
+                try:
+                    inner.event_generate("<<Undo>>")
+                except:
+                    pass
+                return "break"
+            
+            return None
+        
+        # Привязываем к любому нажатию клавиши
+        inner.bind('<KeyPress>', handle_hotkey)
+        
+        # Также привязываем стандартные английские комбинации (как fallback)
+        try:
+            inner.bind('<Control-a>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-A>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-c>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-C>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-v>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-V>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-x>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-X>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-z>', lambda e: handle_hotkey(e) or "break")
+            inner.bind('<Control-Z>', lambda e: handle_hotkey(e) or "break")
+        except:
+            pass  # Если не получилось - не страшно, keycode всё равно работает
+
+
+# ═══════════════════════════════════════════════════════════════
+# GUI
+# ═══════════════════════════════════════════════════════════════
+
+class Card(ctk.CTkFrame):
+    def __init__(self, master, title="", **kw):
+        kw.setdefault("fg_color", PALETTE["card"])
+        kw.setdefault("border_width", 1)
+        kw.setdefault("border_color", PALETTE["border"])
+        super().__init__(master, corner_radius=16, **kw)
+        if title:
+            head = ctk.CTkFrame(self, fg_color="transparent")
+            head.pack(fill="x", padx=18, pady=(14, 10))
+            # золотой маркер слева от заголовка
+            ctk.CTkFrame(head, width=4, height=18, corner_radius=2,
+                         fg_color=PALETTE["gold"]).pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(head, text=title, font=ctk.CTkFont(size=14, weight="bold"),
+                        text_color=PALETTE["text"], anchor="w").pack(side="left", fill="x")
+
+
+class StatsWidget(ctk.CTkFrame):
+    def __init__(self, master, **kw):
+        kw.setdefault("fg_color", "transparent")
+        super().__init__(master, corner_radius=0, **kw)
+        self.labels = {}
+        tiles = [
+            ("found",    "НАЙДЕНО",   "0",    PALETTE["text"]),
+            ("saved",    "СОХРАНЕНО", "0",    PALETTE["gold"]),
+            ("exterior", "ЭКСТЕРЬЕР", "0",    PALETTE["info"]),
+            ("interior", "САЛОН",     "0",    PALETTE["info"]),
+            ("filtered", "ОТСЕЯНО",   "0",    PALETTE["text_dim"]),
+            ("time",     "ВРЕМЯ",     "0:00", PALETTE["success"]),
+        ]
+        for i, (key, title, val, color) in enumerate(tiles):
+            self.grid_columnconfigure(i, weight=1, uniform="stat")
+            tile = ctk.CTkFrame(self, corner_radius=14, fg_color=PALETTE["card"],
+                                border_width=1, border_color=PALETTE["border"])
+            tile.grid(row=0, column=i, padx=(0 if i == 0 else 8, 0), sticky="nsew")
+            self.labels[key] = ctk.CTkLabel(tile, text=val, text_color=color,
+                                            font=ctk.CTkFont(size=22, weight="bold"))
+            self.labels[key].pack(pady=(14, 0))
+            ctk.CTkLabel(tile, text=title, font=ctk.CTkFont(size=10, weight="bold"),
+                        text_color=PALETTE["text_dim"]).pack(pady=(0, 12))
+    
+    def update(self, s: DownloadStats):
+        snap = s.snapshot()
+        self.labels["found"].configure(text=str(snap["total_found"]))
+        self.labels["saved"].configure(text=str(snap["saved"]))
+        self.labels["exterior"].configure(text=str(snap["exterior_count"]))
+        self.labels["interior"].configure(text=str(snap["interior_count"]))
+        self.labels["filtered"].configure(text=str(snap["filtered_size"] + snap["filtered_ai"] + snap["duplicates"]))
+        self.labels["time"].configure(text=snap["elapsed"])
+
+
+class URLList(ctk.CTkScrollableFrame):
+    def __init__(self, master, **kw):
+        kw.setdefault("fg_color", "transparent")
+        super().__init__(master, corner_radius=10, **kw)
+        self.entries = []
+        self.add_row()
+    
+    def add_row(self, url=""):
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", pady=4)
+        status = ctk.CTkLabel(row, text="⚪", width=24)
+        status.pack(side="left", padx=(0, 8))
+        add_tip(status, "⚪ пусто · 🟢 сайт распознан · ⚠️ сайт не поддерживается\n✅ скачано · ❌ ошибка")
+        entry = ctk.CTkEntry(row, placeholder_text="Вставьте сюда ссылку на объявление (Ctrl+V)",
+                             height=40, corner_radius=10,
+                             fg_color=PALETTE["card_inner"], border_color=PALETTE["border"],
+                             text_color=PALETTE["text"], placeholder_text_color=PALETTE["text_dim"])
+        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        add_tip(entry, "Скопируйте адрес объявления из браузера и вставьте сюда.\nПоддерживаются: AutoScout24, Otomoto, Mobile.de, Autoplius, Openlane")
+        
+        def _validate(e=None, w=entry, s=status):
+            """Живая проверка: менеджер сразу видит, подходит ли ссылка"""
+            u = w.get().strip()
+            if not u:
+                w.configure(border_color=PALETTE["border"])
+                s.configure(text="⚪")
+                return
+            full = u if u.startswith("http") else "https://" + u
+            if detect_site(full) != "unknown":
+                w.configure(border_color=PALETTE["success"])
+                s.configure(text="🟢")
+            else:
+                w.configure(border_color=PALETTE["danger"])
+                s.configure(text="⚠️")
+        
+        entry.bind("<KeyRelease>", _validate)
+        entry.bind("<FocusIn>",  lambda e, w=entry: w.configure(border_color=PALETTE["gold"]))
+        entry.bind("<FocusOut>", _validate)
+        if url:
+            entry.insert(0, url)
+            _validate()
+        Keyboard.setup(entry)
+        del_btn = ctk.CTkButton(row, text="✕", width=40, height=40, corner_radius=10,
+                     fg_color="transparent", hover_color=PALETTE["danger"],
+                     text_color=PALETTE["text_dim"],
+                     command=lambda: self._remove(row))
+        del_btn.pack(side="right")
+        add_tip(del_btn, "Удалить эту строку")
+        self.entries.append({"frame": row, "entry": entry, "status": status})
+    
+    def _remove(self, row):
+        if len(self.entries) <= 1:
+            self.entries[0]["entry"].delete(0, "end")
+            return
+        for i, e in enumerate(self.entries):
+            if e["frame"] == row:
+                row.destroy()
+                del self.entries[i]
+                break
+    
+    def clear_all(self):
+        """Удаляет все ссылки"""
+        # Удаляем все строки кроме первой
+        for e in self.entries[1:]:
+            e["frame"].destroy()
+        self.entries = self.entries[:1]
+        # Очищаем первую строку
+        self.entries[0]["entry"].delete(0, "end")
+        self.entries[0]["status"].configure(text="⚪")
+    
+    def get_urls(self) -> List[str]:
+        return [u for _, u in self.get_urls_indexed()]
+    
+    def get_urls_indexed(self) -> List[Tuple[int, str]]:
+        """(индекс строки, URL) — чтобы статусы ✅/❌ вставали на правильные строки,
+        даже если между ссылками есть пустые поля"""
+        result = []
+        for i, e in enumerate(self.entries):
+            u = e["entry"].get().strip()
+            if u:
+                result.append((i, u if u.startswith("http") else "https://" + u))
+        return result
+    
+    def set_status(self, i: int, s: str):
+        icons = {"pending": "⚪", "running": "🔵", "success": "✅", "error": "❌"}
+        if 0 <= i < len(self.entries):
+            self.entries[i]["status"].configure(text=icons.get(s, "⚪"))
+    
+    def import_file(self):
+        path = filedialog.askopenfilename(filetypes=[("Text", "*.txt")])
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    urls = [l.strip() for l in f if l.strip()]
+                self.clear_all()
+                for i, u in enumerate(urls):
+                    if i == 0:
+                        self.entries[0]["entry"].insert(0, u)
+                    else:
+                        self.add_row(u)
+                return len(urls)
+            except:
+                pass
+        return 0
+
+
+# ═══════════════════════════════════════════════════════════════
+# AUTH WINDOW (FINAL FIX)
+# ═══════════════════════════════════════════════════════════════
+
+class AuthWindow(ctk.CTk):
+    """Окно авторизации с прозрачным фоном как в оригинале"""
+    
+    def __init__(self):
+        super().__init__()
+        
+        self.title(f"{APP_NAME}")
+        self.geometry("520x540")
+        self.resizable(False, False)
+        
+        # Центрирование окна
+        self.update_idletasks()
+        width = 520
+        height = 540
+        x = (self.winfo_screenwidth() // 2) - (width // 2)
+        y = (self.winfo_screenheight() // 2) - (height // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        
+        self.result = "none"
+        
+        # Настройка темы
+        ctk.set_appearance_mode("dark")
+        
+        self._setup_icon()
+        self._create_ui()
+        
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def get_result(self) -> str:
+        return self.result
+
+    def _on_close(self):
+        self.result = "none"
+        self.destroy()
+
+    def _setup_icon(self):
+        icon_path = find_resource(ICON_NAME)
+        if icon_path.exists():
+            try:
+                self.iconbitmap(str(icon_path))
+            except:
+                pass
+
+    def _load_background(self):
+        """Ищет fon.webp (или fon.png/jpg) рядом с exe и готовит тёмный премиальный фон"""
+        try:
+            from PIL import Image, ImageFilter
+            
+            bg_path = None
+            for ext in [".webp", ".png", ".jpg", ".jpeg", ".bmp", ".ico"]:
+                cand = find_resource(f"fon{ext}")
+                if cand.exists():
+                    bg_path = cand
+                    break
+            if not bg_path:
+                return None
+            
+            img = Image.open(str(bg_path)).convert("RGB")
+            # cover-масштабирование под окно 520x540 без искажений
+            tw, th = 520, 540
+            ratio = max(tw / img.width, th / img.height)
+            img = img.resize((int(img.width * ratio) + 1, int(img.height * ratio) + 1), Image.LANCZOS)
+            left = (img.width - tw) // 2
+            top = (img.height - th) // 2
+            img = img.crop((left, top, left + tw, top + th))
+            # лёгкое размытие + тёмная вуаль, чтобы карточка читалась
+            img = img.filter(ImageFilter.GaussianBlur(radius=3))
+            img = img.convert("RGBA")
+            overlay = Image.new("RGBA", img.size, (11, 13, 18, 185))  # цвет PALETTE["bg"]
+            img = Image.alpha_composite(img, overlay)
+            
+            logger.info(f"Фон загружен: {bg_path.name}")
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(tw, th))
+        except Exception as e:
+            logger.warning(f"Ошибка загрузки фона: {e}")
+            return None
+
+    def _create_ui(self):
+        self.configure(fg_color=PALETTE["bg"])
+        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
+        
+        # Фон fon.webp (если файл лежит рядом с программой)
+        self.bg_image = self._load_background()
+        if self.bg_image:
+            bg_label = ctk.CTkLabel(self, text="", image=self.bg_image)
+            bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+        
+        # Центральная карточка
+        card = ctk.CTkFrame(self, corner_radius=20, fg_color=PALETTE["card"],
+                            border_width=1, border_color=PALETTE["border"])
+        card.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.86, relheight=0.88)
+        
+        # Логотип-бейдж
+        badge = ctk.CTkFrame(card, width=64, height=64, corner_radius=18, fg_color=PALETTE["gold"])
+        badge.pack(pady=(34, 12))
+        badge.pack_propagate(False)
+        ctk.CTkLabel(badge, text="📸", font=ctk.CTkFont(size=30)).place(relx=0.5, rely=0.5, anchor="center")
+        
+        ctk.CTkLabel(card, text="PHOTO GRABBER", font=F(26, "bold"),
+                    text_color=PALETTE["text"]).pack()
+        ctk.CTkLabel(card, text=f"PRO AI  ·  версия {VERSION}", font=F(12),
+                    text_color=PALETTE["gold"]).pack(pady=(0, 26))
+        
+        # Поле ключа
+        inp = ctk.CTkFrame(card, fg_color="transparent")
+        inp.pack(fill="x", padx=40)
+        ctk.CTkLabel(inp, text="Лицензионный ключ", font=F(12),
+                    text_color=PALETTE["text_dim"]).pack(anchor="w", pady=(0, 5))
+        self.key_entry = ctk.CTkEntry(
+            inp, height=52, justify="center", corner_radius=12,
+            font=ctk.CTkFont(family="Consolas", size=18, weight="bold"),
+            placeholder_text="XXXX-XXXX-XXXX-XXXX",
+            border_width=1, border_color=PALETTE["border"],
+            fg_color=PALETTE["card_inner"], text_color=PALETTE["text"],
+            placeholder_text_color=PALETTE["text_dim"]
+        )
+        self.key_entry.pack(fill="x")
+        self.key_entry.bind("<FocusIn>",  lambda e: self.key_entry.configure(border_color=PALETTE["gold"]))
+        self.key_entry.bind("<FocusOut>", lambda e: self.key_entry.configure(border_color=PALETTE["border"]))
+        self.key_entry.bind("<Return>", lambda e: self._activate())
+        Keyboard.setup(self.key_entry)
+        
+        self.error_label = ctk.CTkLabel(card, text="", font=F(12), text_color=PALETTE["danger"])
+        self.error_label.pack(pady=(10, 0))
+        
+        # Кнопки
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=40, pady=(14, 30), side="bottom")
+        
+        self.activate_btn = ctk.CTkButton(
+            btns, text="АКТИВИРОВАТЬ", font=F(14, "bold"),
+            height=52, corner_radius=12,
+            fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"],
+            text_color="#14161C", command=self._activate
+        )
+        self.activate_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        
+        self.demo_btn = ctk.CTkButton(
+            btns, text="Демо-режим", font=F(13),
+            height=52, corner_radius=12,
+            fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+            hover_color=PALETTE["card_inner"], text_color=PALETTE["text"],
+            command=self._start_demo
+        )
+        self.demo_btn.pack(side="right", fill="x", expand=True, padx=(8, 0))
+        
+        self.after(100, lambda: self.key_entry.focus())
+
+    def _activate(self):
+        key = self.key_entry.get().strip()
+        if not key:
+            self.error_label.configure(text="⚠️ Введите ключ!", text_color="#EF4444")
+            return
+        
+        if not keyauthapp.initialized:
+            # Фоновая инициализация могла ещё не завершиться — пробуем сейчас
+            self.error_label.configure(text="⏳ Подключение к серверу...", text_color=PALETTE["gold"])
+            self.update()
+            keyauthapp.init()
+            if not keyauthapp.initialized:
+                self.error_label.configure(text="⚠️ Сервис недоступен. Проверьте интернет", text_color="#F59E0B")
+                return
+        
+        self.activate_btn.configure(state="disabled", text="⏳")
+        self.update()
+        
+        success, message = keyauthapp.license(key)
+        
+        if success:
+            self.error_label.configure(text=f"✅ {message}", text_color="#10B981")
+            self.result = "licensed"
+            self.after(1000, self.destroy)
+        else:
+            self.error_label.configure(text=f"❌ {message}", text_color="#EF4444")
+            self.activate_btn.configure(state="normal", text="Активировать")
+
+    def _start_demo(self):
+        self.result = "demo"
+        self.destroy()
+
+
+# ═══════════════════════════════════════════════════════════════
+# APP
+# ═══════════════════════════════════════════════════════════════
+
+class App(ctk.CTk):
+    def __init__(self, license_mode: str = "licensed", selftest: bool = False):
+        super().__init__()
+        
+        self.license_mode = license_mode  # "licensed" или "demo"
+        self.selftest = selftest
+        
+        # Заголовок с пометкой режима
+        if self.license_mode == "demo":
+            self.title(f"📸 {APP_NAME} v{VERSION} [ДЕМО]")
+        else:
+            self.title(f"📸 {APP_NAME} v{VERSION}")
+        
+        self.geometry("1150x850")
+        self.minsize(950, 750)
+        
+        self.config = AppConfig.load()
+        ctk.set_appearance_mode("dark")  # премиальная тёмная тема
+        ctk.set_default_color_theme("blue")
+        self.queue = Queue()
+        self.stop_event = Event()
+        self.worker = None
+        self.current_downloader = None
+        self.stats = DownloadStats()
+        
+        self.setup_ui()
+        
+        # Иконка - с задержкой после полной инициализации
+        self.after(100, self._setup_icon)
+        
+        self.after(150, self.process_queue)
+        self.after(500, self._load_ai)
+        
+        # Приветствие с инструкцией
+        self.after(400, self._show_welcome)
+        
+        if not self.selftest:
+            # Первый запуск: спрашиваем, куда сохранять объявления
+            if not self.config.folder_confirmed:
+                self.after(800, self._ask_folder_first_run)
+            # Тихая проверка обновлений через пару секунд после старта
+            if self.config.auto_update:
+                self.after(2500, lambda: self.check_updates(manual=False))
+        
+        # Показываем ограничения демо-режима
+        if self.license_mode == "demo":
+            self.after(600, self._show_demo_limitations)
+    
+    def _show_welcome(self):
+        self.log("Вставьте ссылку на объявление и нажмите «Запустить».")
+        self.log("💡 Наведите мышку на любую кнопку — появится подсказка")
+        self.log("─" * 50)
+    
+    def _show_demo_limitations(self):
+        """Показать информацию об ограничениях демо-режима"""
+        self.log("=" * 50)
+        self.log("⚠️ ДЕМО-РЕЖИМ - Ограничения:")
+        self.log("  • Максимум 2 URL за сессию")
+        self.log("  • Максимум 10 фото с каждого объявления")
+        self.log("  • AI-фильтрация отключена")
+        self.log("  • Водяной знак на фото")
+        self.log("=" * 50)
+        self.log("💡 Для снятия ограничений приобретите лицензию")
+        self.log("")
+    
+    def _setup_icon(self):
+        """Установка иконки для заголовка и панели задач"""
+        icon_path = find_resource(ICON_NAME)
+        
+        if not icon_path.exists():
+            logger.warning(f"Иконка не найдена: {icon_path}")
+            return
+        
+        icon_str = str(icon_path)
+        logger.info(f"Загрузка иконки: {icon_str}")
+        
+        try:
+            # Windows
+            if sys.platform == "win32":
+                # Способ 1: iconbitmap
+                try:
+                    self.iconbitmap(default=icon_str)
+                except Exception as e:
+                    logger.debug(f"iconbitmap error: {e}")
+                
+                # Способ 2: WinAPI для панели задач
+                try:
+                    self.update_idletasks()
+                    self.update()
+                    
+                    # Получаем HWND
+                    hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                    if not hwnd:
+                        hwnd = self.winfo_id()
+                    
+                    # Загружаем иконки
+                    WM_SETICON = 0x0080
+                    IMAGE_ICON = 1
+                    LR_LOADFROMFILE = 0x0010
+                    
+                    hicon_big = ctypes.windll.user32.LoadImageW(
+                        None, icon_str, IMAGE_ICON, 48, 48, LR_LOADFROMFILE
+                    )
+                    hicon_small = ctypes.windll.user32.LoadImageW(
+                        None, icon_str, IMAGE_ICON, 16, 16, LR_LOADFROMFILE
+                    )
+                    
+                    if hicon_big:
+                        ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, 1, hicon_big)
+                        logger.debug("Big icon set")
+                    if hicon_small:
+                        ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
+                        logger.debug("Small icon set")
+                        
+                except Exception as e:
+                    logger.debug(f"WinAPI icon error: {e}")
+            
+            # Через PIL (работает везде)
+            try:
+                from PIL import Image, ImageTk
+                
+                img = Image.open(icon_str)
+                self._icon_images = []
+                
+                for size in [16, 32, 48, 64, 128, 256]:
+                    try:
+                        resized = img.resize((size, size), Image.LANCZOS)
+                        photo = ImageTk.PhotoImage(resized)
+                        self._icon_images.append(photo)
+                    except:
+                        continue
+                
+                if self._icon_images:
+                    self.iconphoto(True, *self._icon_images)
+                    logger.info("✓ Иконка установлена через iconphoto")
+                    
+            except Exception as e:
+                logger.debug(f"PIL icon error: {e}")
+            
+            logger.info(f"✓ Иконка загружена: {icon_path.name}")
+            
+        except Exception as e:
+            logger.error(f"Ошибка установки иконки: {e}")
+    
+    def _load_ai(self):
+        self.log("🧠 Загрузка AI модели...")
+        if not MODELS_DIR.exists():
+            self.log("❌ Папка models не найдена!")
+            self.ai_status.configure(text="❌ Нет моделей")
+            return
+        ok, missing = clip_model.check_files()
+        if not ok:
+            self.log(f"❌ Нет файлов: {', '.join(missing)}")
+            self.ai_status.configure(text="❌ Нет моделей")
+            return
+        self.ai_status.configure(text="⏳ Загрузка...")
+        def load():
+            success = clip_model.load()
+            self.queue.put(("ai_loaded", success))
+        Thread(target=load, daemon=True).start()
+    
+    def setup_ui(self):
+        self.configure(fg_color=PALETTE["bg"])
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        
+        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
+        CARD = PALETTE["card_inner"]
+        
+        # ══════════ SIDEBAR — как в привычной версии: всё сразу видно ══════════
+        side = ctk.CTkFrame(self, width=300, corner_radius=0, fg_color=PALETTE["sidebar"])
+        side.grid(row=0, column=0, sticky="nsew")
+        side.grid_propagate(False)
+        
+        logo = ctk.CTkFrame(side, fg_color="transparent")
+        logo.pack(fill="x", padx=20, pady=(18, 10))
+        ctk.CTkLabel(logo, text="📸", font=ctk.CTkFont(size=28)).pack(side="left")
+        ctk.CTkLabel(logo, text=f"{APP_NAME}\nv{VERSION}", font=F(13, "bold"),
+                    text_color=PALETTE["text"], justify="left").pack(side="left", padx=10)
+        
+        def divider(pady=8):
+            ctk.CTkFrame(side, height=1, fg_color=PALETTE["border"]).pack(fill="x", padx=20, pady=pady)
+        
+        def section(txt):
+            ctk.CTkLabel(side, text=txt, font=F(12, "bold"),
+                        text_color=PALETTE["gold"]).pack(anchor="w", padx=20, pady=(6, 6))
+        
+        ctk.CTkLabel(side, text="AutoScout24 · Otomoto · Mobile.de\nAutoplius · Openlane",
+                    font=F(10), justify="left",
+                    text_color=PALETTE["text_dim"]).pack(anchor="w", padx=20, pady=(0, 2))
+        divider()
+        
+        # ── НАСТРОЙКИ ──
+        section("⚙️ НАСТРОЙКИ")
+        
+        ctk.CTkLabel(side, text="📁 Папка:", font=F(12),
+                    text_color=PALETTE["text"]).pack(anchor="w", padx=20, pady=(2, 2))
+        ff = ctk.CTkFrame(side, fg_color="transparent")
+        ff.pack(fill="x", padx=20)
+        self.folder_var = ctk.StringVar(value=str(Path(self.config.save_folder).absolute()))
+        fe = ctk.CTkEntry(ff, textvariable=self.folder_var, height=32, corner_radius=8,
+                          fg_color=CARD, border_color=PALETTE["border"], text_color=PALETTE["text"])
+        fe.pack(side="left", fill="x", expand=True)
+        Keyboard.setup(fe)
+        add_tip(fe, "Сюда сохраняются фото (папки по дате и названию авто)")
+        b = ctk.CTkButton(ff, text="...", width=38, height=32, corner_radius=8,
+                     fg_color=CARD, hover_color=PALETTE["border"],
+                     text_color=PALETTE["gold"], command=self._browse)
+        b.pack(side="right", padx=(6, 0))
+        add_tip(b, "Выбрать другую папку")
+        
+        self.headless_var = ctk.BooleanVar(value=self.config.headless)
+        c1 = ctk.CTkCheckBox(side, text="🖥️ Скрытый браузер", variable=self.headless_var, font=F(12),
+                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
+                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
+                       border_color=PALETTE["border"], command=self._save)
+        c1.pack(anchor="w", padx=20, pady=6)
+        add_tip(c1, "Включено — браузер работает невидимо в фоне (рекомендуется)")
+        
+        self.auto_open_var = ctk.BooleanVar(value=self.config.auto_open_folder)
+        c2 = ctk.CTkCheckBox(side, text="📂 Открывать папку в конце", variable=self.auto_open_var, font=F(12),
+                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
+                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
+                       border_color=PALETTE["border"], command=self._save)
+        c2.pack(anchor="w", padx=20, pady=(0, 4))
+        add_tip(c2, "Когда фото скачаются — папка откроется сама")
+        
+        ctk.CTkLabel(side, text="🌐 Прокси (опционально):", font=F(12),
+                    text_color=PALETTE["text"]).pack(anchor="w", padx=20, pady=(6, 2))
+        self.proxy_var = ctk.StringVar(value=self.config.proxy)
+        pe = ctk.CTkEntry(side, textvariable=self.proxy_var, height=32, corner_radius=8,
+                          placeholder_text="http://ip:port", fg_color=CARD,
+                          border_color=PALETTE["border"], text_color=PALETTE["text"],
+                          placeholder_text_color=PALETTE["text_dim"])
+        pe.pack(fill="x", padx=20)
+        Keyboard.setup(pe)
+        pe.bind("<KeyRelease>", lambda e: self._save())
+        add_tip(pe, "Оставьте пустым, если прокси не нужен")
+        
+        divider()
+        # ── AI ФИЛЬТРАЦИЯ ──
+        section("🤖 AI ФИЛЬТРАЦИЯ")
+        
+        self.use_ai_var = ctk.BooleanVar(value=self.config.use_ai_filter)
+        c3 = ctk.CTkCheckBox(side, text="Включить AI", variable=self.use_ai_var, font=F(12),
+                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
+                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
+                       border_color=PALETTE["border"], command=self._save)
+        c3.pack(anchor="w", padx=20, pady=2)
+        add_tip(c3, "AI оставляет только фото автомобиля и отсеивает лишнее")
+        
+        tf = ctk.CTkFrame(side, fg_color="transparent")
+        tf.pack(fill="x", padx=20, pady=4)
+        l1 = ctk.CTkLabel(tf, text="Искать:", font=F(12), text_color=PALETTE["text"])
+        l1.pack(side="left")
+        add_tip(l1, "any — все фото авто\nexterior — только кузов\ninterior — только салон")
+        self.ai_type_var = ctk.StringVar(value=self.config.ai_filter_type)
+        ctk.CTkOptionMenu(tf, values=["any", "exterior", "interior"], variable=self.ai_type_var,
+                         width=120, height=30, corner_radius=8, fg_color=CARD,
+                         button_color=PALETTE["gold_dim"], button_hover_color=PALETTE["gold"],
+                         text_color=PALETTE["text"], dropdown_fg_color=PALETTE["card"],
+                         command=lambda _: self._save()).pack(side="right")
+        
+        l2 = ctk.CTkLabel(side, text="Порог:", font=F(12), text_color=PALETTE["text"])
+        l2.pack(anchor="w", padx=20, pady=(6, 2))
+        add_tip(l2, "Выше — строже отбор. Стандарт: 70%")
+        self.threshold = ctk.CTkSlider(side, from_=0.3, to=0.9, number_of_steps=12,
+                                       progress_color=PALETTE["gold"], button_color=PALETTE["gold"],
+                                       button_hover_color=PALETTE["gold_hover"], fg_color=CARD,
+                                       command=self._on_threshold)
+        self.threshold.set(self.config.ai_threshold)
+        self.threshold.pack(fill="x", padx=20)
+        self.threshold_lbl = ctk.CTkLabel(side, text=f"{self.config.ai_threshold:.0%}",
+                                          font=F(12, "bold"), text_color=PALETTE["gold"])
+        self.threshold_lbl.pack(anchor="e", padx=20)
+        
+        self.ai_status = ctk.CTkLabel(side, text="⏳ AI загружается...", font=F(11),
+                                      text_color=PALETTE["text_dim"])
+        self.ai_status.pack(pady=(6, 2))
+        
+        divider()
+        # ── ПРОИЗВОДИТЕЛЬНОСТЬ ──
+        section("⚡ ПРОИЗВОДИТЕЛЬНОСТЬ")
+        
+        cf = ctk.CTkFrame(side, fg_color="transparent")
+        cf.pack(fill="x", padx=20, pady=3)
+        ctk.CTkLabel(cf, text="💾 Кэш:", font=F(12), text_color=PALETTE["text"]).pack(side="left")
+        self.cache_var = ctk.StringVar(value=str(self.config.cache_size_mb))
+        ctk.CTkOptionMenu(cf, values=["256", "512", "1024", "2048"], variable=self.cache_var,
+                         width=100, height=30, corner_radius=8, fg_color=CARD,
+                         button_color=PALETTE["gold_dim"], button_hover_color=PALETTE["gold"],
+                         text_color=PALETTE["text"], dropdown_fg_color=PALETTE["card"],
+                         command=lambda _: self._save()).pack(side="right")
+        
+        wf = ctk.CTkFrame(side, fg_color="transparent")
+        wf.pack(fill="x", padx=20, pady=3)
+        ctk.CTkLabel(wf, text="🔄 Потоков:", font=F(12), text_color=PALETTE["text"]).pack(side="left")
+        self.workers_var = ctk.StringVar(value=str(self.config.download_workers))
+        ctk.CTkOptionMenu(wf, values=["4", "6", "8", "12", "16"], variable=self.workers_var,
+                         width=100, height=30, corner_radius=8, fg_color=CARD,
+                         button_color=PALETTE["gold_dim"], button_hover_color=PALETTE["gold"],
+                         text_color=PALETTE["text"], dropdown_fg_color=PALETTE["card"],
+                         command=lambda _: self._save()).pack(side="right")
+        
+        self.skip_var = ctk.BooleanVar(value=self.config.skip_validation)
+        ctk.CTkCheckBox(side, text="📥 Без фильтра размера", variable=self.skip_var, font=F(12),
+                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
+                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
+                       border_color=PALETTE["border"], command=self._save).pack(anchor="w", padx=20, pady=(8, 10))
+        
+        self.theme_menu = None
+        
+        # ══════════ MAIN ══════════
+        main = ctk.CTkFrame(self, fg_color="transparent")
+        main.grid(row=0, column=1, sticky="nsew", padx=20, pady=20)
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(3, weight=1)
+        
+        # Куда сохраняем — всегда на виду, меняется в один клик
+        fbar = ctk.CTkFrame(main, corner_radius=12, fg_color=PALETTE["card"],
+                            border_width=1, border_color=PALETTE["border"])
+        fbar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        ctk.CTkLabel(fbar, text="📁 Сохранять в:", font=F(12, "bold"),
+                     text_color=PALETTE["text"]).pack(side="left", padx=(16, 8), pady=10)
+        self.upd_btn = ctk.CTkButton(fbar, text=f"⟳ v{VERSION}", width=96, height=30, corner_radius=8, font=F(11),
+                                     fg_color="transparent", hover_color=CARD, text_color=PALETTE["text_dim"],
+                                     command=lambda: self.check_updates(manual=True))
+        self.upd_btn.pack(side="right", padx=(4, 10))
+        add_tip(self.upd_btn, "Проверить обновления программы")
+        bo = ctk.CTkButton(fbar, text="Открыть", width=84, height=30, corner_radius=8, font=F(12),
+                           fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["text"],
+                           command=self._open_folder)
+        bo.pack(side="right", padx=4)
+        add_tip(bo, "Открыть эту папку в Проводнике")
+        bch = ctk.CTkButton(fbar, text="Изменить…", width=96, height=30, corner_radius=8, font=F(12, "bold"),
+                            fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["gold"],
+                            command=self._browse)
+        bch.pack(side="right", padx=4)
+        add_tip(bch, "Выбрать другую папку для объявлений")
+        self.folder_lbl = ctk.CTkLabel(fbar, textvariable=self.folder_var, anchor="w",
+                                       font=ctk.CTkFont(family="Consolas", size=12),
+                                       text_color=PALETTE["gold"])
+        self.folder_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        add_tip(self.folder_lbl, "Внутри создаётся папка с датой, а в ней — папка на каждое объявление")
+        
+        url_card = Card(main, title="🔗 Ссылки на объявления")
+        url_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        
+        bf = ctk.CTkFrame(url_card, fg_color="transparent")
+        bf.pack(fill="x", padx=16, pady=(0, 8))
+        ba = ctk.CTkButton(bf, text="➕ Добавить", width=110, height=32, corner_radius=8, font=F(12),
+                     fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["gold"],
+                     command=lambda: self.url_list.add_row())
+        ba.pack(side="left", padx=(0, 8))
+        add_tip(ba, "Добавить строку для ещё одной ссылки")
+        bi = ctk.CTkButton(bf, text="📄 Импорт", width=100, height=32, corner_radius=8, font=F(12),
+                     fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["text"],
+                     command=self._import)
+        bi.pack(side="left", padx=(0, 8))
+        add_tip(bi, "Загрузить список ссылок из .txt")
+        bc = ctk.CTkButton(bf, text="🗑️ Очистить все", width=120, height=32, corner_radius=8, font=F(12),
+                     fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                     hover_color=CARD, text_color=PALETTE["text_dim"],
+                     command=lambda: self.url_list.clear_all())
+        bc.pack(side="left")
+        add_tip(bc, "Убрать все ссылки")
+        
+        self.url_list = URLList(url_card, height=140)
+        self.url_list.pack(fill="x", padx=16, pady=(0, 14))
+        
+        self.stats_widget = StatsWidget(main)
+        self.stats_widget.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        
+        log_card = Card(main, title="📋 Журнал операций")
+        log_card.grid(row=3, column=0, sticky="nsew")
+        
+        self.status_label = ctk.CTkLabel(log_card, text="🟢 Готов к работе",
+                                         font=F(12, "bold"), text_color=PALETTE["text"], anchor="w")
+        self.status_label.pack(fill="x", padx=16, pady=(0, 6))
+        
+        self.progress = ctk.CTkProgressBar(log_card, height=8, corner_radius=4,
+                                           progress_color=PALETTE["gold"], fg_color=CARD)
+        self.progress.pack(fill="x", padx=16, pady=(0, 8))
+        self.progress.set(0)
+        
+        self.log_box = ctk.CTkTextbox(log_card, corner_radius=10,
+                                      font=ctk.CTkFont(family="Consolas", size=12),
+                                      fg_color=PALETTE["log_bg"], text_color=PALETTE["log_text"],
+                                      border_width=1, border_color=PALETTE["border"])
+        self.log_box.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        Keyboard.setup(self.log_box)
+        
+        ctrl = ctk.CTkFrame(main, fg_color="transparent")
+        ctrl.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+        
+        self.start_btn = ctk.CTkButton(ctrl, text="🚀 Запустить", font=F(15, "bold"),
+                                       height=45, width=180, corner_radius=10,
+                                       fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"],
+                                       text_color="#14161C", command=self.start)
+        self.start_btn.pack(side="left", padx=(0, 12))
+        add_tip(self.start_btn, "Начать скачивание фото по всем ссылкам")
+        
+        self.stop_btn = ctk.CTkButton(ctrl, text="⏹ Стоп", height=45, width=120, corner_radius=10,
+                                      font=F(13, "bold"), fg_color=PALETTE["danger"],
+                                      hover_color=PALETTE["danger_hover"], command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(0, 12))
+        add_tip(self.stop_btn, "Прервать — уже скачанные фото останутся")
+        
+        ctk.CTkButton(ctrl, text="🧹 Очистить", height=45, width=120, corner_radius=10, font=F(12),
+                     fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                     hover_color=CARD, text_color=PALETTE["text_dim"],
+                     command=lambda: self.log_box.delete("1.0", "end")).pack(side="left")
+        
+        ctk.CTkButton(ctrl, text="ℹ️ О программе", height=45, width=130, corner_radius=10, font=F(12),
+                     fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                     hover_color=CARD, text_color=PALETTE["text_dim"],
+                     command=self._show_about).pack(side="right", padx=(12, 0))
+        
+        bfo = ctk.CTkButton(ctrl, text="📂 Папка", height=45, width=110, corner_radius=10, font=F(12, "bold"),
+                     fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["gold"],
+                     command=self._open_folder)
+        bfo.pack(side="right")
+        add_tip(bfo, "Открыть папку с фото")
+    
+    def set_status(self, text: str):
+        try:
+            self.status_label.configure(text=text)
+        except Exception:
+            pass
+    
+    def log(self, msg: str):
+        ts = time.strftime('%H:%M:%S')
+        self.log_box.insert("end", f"[{ts}] {msg}\n")
+        self.log_box.see("end")
+    
+    def _browse(self):
+        cur = self.folder_var.get()
+        f = filedialog.askdirectory(parent=self, title="Папка для объявлений",
+                                    initialdir=cur if Path(cur).exists() else str(Path.home()))
+        if not f:
+            return
+        f = str(Path(f))
+        problem = check_folder_writable(f)
+        if problem:
+            messagebox.showwarning("Папка недоступна", problem, parent=self)
+            return
+        self._set_folder(f)
+    
+    def _set_folder(self, path: str):
+        self.folder_var.set(path)
+        self.config.folder_confirmed = True
+        self._save()
+        self.log(f"📁 Объявления сохраняются в: {path}")
+    
+    def _ask_folder_first_run(self):
+        FolderDialog(self, self.folder_var.get(), self._set_folder)
+    
+    def check_updates(self, manual: bool = True):
+        """manual=True — нажали кнопку: сообщаем и когда обновлений нет, и когда нет связи"""
+        if getattr(self, "_upd_busy", False):
+            return
+        self._upd_busy = True
+        if manual:
+            self.upd_btn.configure(text="⟳ Проверяю…")
+        
+        def work():
+            try:
+                self.queue.put(("update", fetch_update_info(), None, manual))
+            except Exception as e:
+                logger.warning(f"Проверка обновлений: {e}")
+                self.queue.put(("update", None, str(e), manual))
+        Thread(target=work, daemon=True).start()
+    
+    def _on_update_info(self, info, error, manual: bool):
+        self._upd_busy = False
+        self.upd_btn.configure(text=f"⟳ v{VERSION}")
+        if info:
+            self.upd_btn.configure(text=f"⬆ Обновить до {info['version']}", text_color=PALETTE["gold"])
+            self._update_info = info
+            if manual or info["version"] != self.config.skipped_version:
+                self.config.skipped_version = info["version"]  # сам больше не всплывает, кнопка остаётся
+                self.config.save()
+                UpdateDialog(self, info)
+        elif manual:
+            if error:
+                messagebox.showwarning("Обновления", "Не удалось проверить обновления.\nПроверьте интернет и попробуйте ещё раз.", parent=self)
+            else:
+                messagebox.showinfo("Обновления", f"У вас последняя версия — {VERSION}.", parent=self)
+    
+    def _import(self):
+        n = self.url_list.import_file()
+        if n:
+            self.log(f"📄 Импортировано: {n}")
+    
+    def _open_folder(self):
+        f = Path(self.folder_var.get())
+        f.mkdir(parents=True, exist_ok=True)
+        open_folder(str(f))
+    
+    def _show_about(self):
+        """Показывает окно с информацией о программе"""
+        about_window = ctk.CTkToplevel(self)
+        about_window.title(f"О программе - {APP_NAME}")
+        about_window.geometry("800x600")
+        about_window.resizable(False, False)
+        
+        # Центрирование окна
+        about_window.update_idletasks()
+        x = (about_window.winfo_screenwidth() // 2) - (800 // 2)
+        y = (about_window.winfo_screenheight() // 2) - (600 // 2)
+        about_window.geometry(f"800x600+{x}+{y}")
+        
+        # Заголовок
+        header = ctk.CTkFrame(about_window, fg_color=("gray85", "gray20"))
+        header.pack(fill="x", padx=0, pady=0)
+        
+        title_frame = ctk.CTkFrame(header, fg_color="transparent")
+        title_frame.pack(pady=20)
+        
+        ctk.CTkLabel(title_frame, text="📸", font=ctk.CTkFont(size=48)).pack()
+        ctk.CTkLabel(title_frame, text=f"{APP_NAME} v{VERSION}", 
+                    font=ctk.CTkFont(size=24, weight="bold")).pack()
+        ctk.CTkLabel(title_frame, text="Профессиональный загрузчик фотографий автомобилей",
+                    font=ctk.CTkFont(size=12), text_color=("gray50", "gray60")).pack(pady=(4, 0))
+        
+        # Основной контент
+        content = ctk.CTkScrollableFrame(about_window)
+        content.pack(fill="both", expand=True, padx=20, pady=20)
+        
+        info_text = f"""
+═══════════════════════════════════════════════════════════════════
+
+🌐 ПОДДЕРЖИВАЕМЫЕ САЙТЫ
+
+• AutoScout24 (autoscout24.ru, autoscout24.com, autoscout24.de, autoscout24.pl)
+  - Полная поддержка всех региональных версий
+  - Извлечение всех данных об автомобиле
+  - Автоматическое извлечение технических характеристик
+
+• Otomoto.pl
+  - Крупнейшая польская автомобильная площадка
+  - Полная поддержка извлечения данных
+  - Автоматическая обработка галереи изображений
+
+• Mobile.de
+  - Ведущая немецкая автомобильная площадка
+  - Поддержка высококачественных изображений
+  - Извлечение полной информации об автомобиле
+
+═══════════════════════════════════════════════════════════════════
+
+🚀 ОСНОВНЫЕ ФУНКЦИИ
+
+📸 Автоматическая загрузка фотографий
+  Программа автоматически сканирует страницу объявления и загружает все 
+  доступные фотографии в высоком качестве. Поддерживается пакетная обработка
+  множества объявлений одновременно.
+
+🤖 AI-фильтрация изображений (ONNX CLIP)
+  Встроенная нейросеть автоматически классифицирует фотографии на:
+  • Экстерьер автомобиля - внешние фото кузова
+  • Интерьер - фото салона и внутренних элементов
+  • Нерелевантные фото - автоматически отсеиваются
+  
+  Вы можете настроить порог уверенности AI (30-90%) и выбрать какие типы
+  фото загружать: все, только экстерьер или только салон.
+
+📝 Извлечение информации об автомобиле
+  Автоматически извлекает и сохраняет в текстовый файл:
+  • Название и модель автомобиля
+  • Цену
+  • Технические характеристики (пробег, год, мощность, трансмиссия и т.д.)
+  • Историю автомобиля
+  • Комплектацию и опции
+  • Цвет кузова и обивки
+  • Описание от продавца
+  
+  Сохраняет два файла: краткую версию и полную с детальной информацией.
+
+🔍 Умная фильтрация
+  • Автоматическое удаление дубликатов по хешу изображения
+  • Фильтрация по размеру (минимум 300x200 пикселей)
+  • Фильтрация по соотношению сторон (0.5-3.0)
+  • Автоматическое удаление служебных изображений (иконки, лого, баннеры)
+  • Можно отключить фильтр размера для загрузки всех фото
+
+🌐 Поддержка прокси
+  Возможность использования прокси-серверов для обхода региональных 
+  ограничений или анонимности. Поддерживаемые форматы:
+  • HTTP: http://ip:port
+  • HTTPS: https://ip:port  
+  • SOCKS5: socks5://ip:port
+
+🖥️ Скрытый браузер
+  Работа в headless режиме - браузер работает в фоне без открытия окна.
+  Можно отключить для отладки и наблюдения за процессом.
+
+📂 Удобная организация файлов
+  Автоматическое создание папок по структуре:
+  Папка сохранения / Дата / Название автомобиля
+  
+  Например: Pictures/PhotoGrabber/2026-01-19/BMW_320i_2020
+
+⚡ Многопоточная загрузка
+  Настройка количества параллельных потоков загрузки (4-16).
+  Больше потоков = быстрее загрузка, но выше нагрузка на систему.
+
+💾 LRU-кэш
+  Умное кэширование загруженных изображений (256MB-2GB) позволяет
+  избежать повторной загрузки при обработке нескольких похожих объявлений.
+
+═══════════════════════════════════════════════════════════════════
+
+⚙️ ПАНЕЛЬ НАСТРОЕК
+
+📁 Папка для сохранения
+  Выберите куда сохранять загруженные фото. По умолчанию: Pictures/PhotoGrabber
+
+🖥️ Скрытый браузер
+  Включите для работы в фоновом режиме без отображения окна браузера.
+
+🌐 Прокси
+  Укажите прокси-сервер в формате http://ip:port для анонимности или
+  обхода блокировок. Поле опционально.
+
+🤖 AI фильтрация
+  • Включить AI - активирует нейросетевую фильтрацию
+  • Искать - выберите тип фото: any (все), exterior (экстерьер), interior (салон)
+  • Порог - уровень уверенности AI (выше = строже фильтр)
+
+⚡ Производительность
+  • Кэш - размер памяти для кэширования (256-2048 MB)
+  • Потоков - количество параллельных загрузок (4-16)
+
+📥 Без фильтра размера
+  Отключает проверку минимального размера и пропорций изображения.
+
+🎨 Тема
+  Выбор цветовой схемы: system (системная), dark (тёмная), light (светлая)
+
+═══════════════════════════════════════════════════════════════════
+
+🔗 РАБОТА СО ССЫЛКАМИ
+
+➕ Добавить - добавляет новое поле для ввода URL
+📄 Импорт - загружает список URL из текстового файла (по одной ссылке на строку)
+🗑️ Очистить все - удаляет все введённые ссылки
+
+Статусы обработки:
+⚪ - ожидание
+🔵 - обработка
+✅ - успешно
+❌ - ошибка
+
+═══════════════════════════════════════════════════════════════════
+
+📊 СТАТИСТИКА
+
+В реальном времени отображается:
+• 📸 Найдено - общее количество обнаруженных изображений
+• 💾 Сохранено - количество успешно сохранённых фото
+• 🚗 Экстерьер - фото внешнего вида автомобиля
+• 🪑 Салон - фото интерьера
+• 🔍 Отсеяно - количество отфильтрованных изображений
+• ⏱ Время - время выполнения текущей задачи
+
+═══════════════════════════════════════════════════════════════════
+
+🎯 СОВЕТЫ ПО ИСПОЛЬЗОВАНИЮ
+
+1. Для максимальной скорости:
+   - Увеличьте кэш до 1024-2048 MB
+   - Установите 12-16 потоков загрузки
+   - Отключите фильтрацию AI
+
+2. Для максимального качества:
+   - Включите AI фильтрацию
+   - Установите порог 60-70%
+   - Выберите нужный тип фото (экстерьер/интерьер)
+
+3. Для экономии трафика:
+   - Используйте меньший размер кэша
+   - Уменьшите количество потоков до 4-6
+   - Включите все фильтры
+
+4. При проблемах с доступом:
+   - Используйте прокси-сервер
+   - Уменьшите количество одновременных потоков
+   - Попробуйте отключить headless режим для отладки
+
+═══════════════════════════════════════════════════════════════════
+
+💻 СИСТЕМНЫЕ ТРЕБОВАНИЯ
+
+• Windows 10/11, macOS, Linux
+• Python 3.8 или новее (для версии с исходным кодом)
+• 4 GB RAM (рекомендуется 8 GB)
+• Интернет-соединение
+• Свободное место на диске для сохранения фото
+
+═══════════════════════════════════════════════════════════════════
+
+📜 ЛИЦЕНЗИЯ И АВТОРСКИЕ ПРАВА
+
+© 2024-2026 Photo Grabber PRO AI
+Все права защищены.
+
+Программа предоставляется "как есть" без каких-либо гарантий.
+Использование программы для загрузки изображений должно соответствовать
+правилам использования соответствующих веб-сайтов.
+
+═══════════════════════════════════════════════════════════════════
+"""
+        
+        text = ctk.CTkTextbox(content, font=ctk.CTkFont(family="Consolas", size=11),
+                             wrap="word", height=400)
+        text.pack(fill="both", expand=True)
+        text.insert("1.0", info_text)
+        text.configure(state="disabled")
+        
+        # Кнопка закрытия
+        btn_frame = ctk.CTkFrame(about_window, fg_color="transparent")
+        btn_frame.pack(pady=(0, 20))
+        ctk.CTkButton(btn_frame, text="Закрыть", width=120, height=35,
+                     command=about_window.destroy).pack()
+
+    
+    def _theme(self, t: str):
+        ctk.set_appearance_mode(t)
+        self.config.theme = t
+        self._save()
+    
+    def _on_threshold(self, v):
+        self.threshold_lbl.configure(text=f"{v:.0%}")
+        self.config.ai_threshold = v
+        self.config.save()  # ФИКС: раньше значение слайдера терялось при перезапуске
+    
+    def _save(self):
+        self.config.save_folder = self.folder_var.get()
+        self.config.headless = self.headless_var.get()
+        self.config.proxy = self.proxy_var.get().strip()
+        self.config.skip_validation = self.skip_var.get()
+        self.config.auto_open_folder = self.auto_open_var.get()
+        self.config.use_ai_filter = self.use_ai_var.get()
+        self.config.ai_filter_type = self.ai_type_var.get()
+        self.config.cache_size_mb = int(self.cache_var.get())
+        self.config.download_workers = int(self.workers_var.get())
+        self.config.save()
+    
+    def process_queue(self):
+        try:
+            while True:
+                item = self.queue.get_nowait()
+                if item[0] == "log":
+                    self.log(item[1])
+                elif item[0] == "status":
+                    self.set_status(item[1])
+                elif item[0] == "update":
+                    self._on_update_info(item[1], item[2], item[3])
+                elif item[0] == "progress":
+                    self.progress.set(min(item[1] / max(item[2], 1), 1.0))
+                elif item[0] == "stats":
+                    self.stats = item[1]
+                    self.stats_widget.update(self.stats)
+                elif item[0] == "url_status":
+                    self.url_list.set_status(item[1], item[2])
+                elif item[0] == "finished":
+                    self._on_finished()
+                elif item[0] == "ai_loaded":
+                    if item[1]:
+                        self.ai_status.configure(text="✅ AI готов")
+                        self.log("✅ AI модель загружена!")
+                    else:
+                        self.ai_status.configure(text="❌ Ошибка")
+                        self.log(f"❌ {clip_model.load_error}")
+        except Empty:
+            pass
+        self.after(100, self.process_queue)
+    
+    def start(self):
+        if self.worker and self.worker.is_alive():
+            return
+        indexed_urls = self.url_list.get_urls_indexed()
+        if not indexed_urls:
+            messagebox.showwarning("Внимание", "Добавьте URL")
+            return
+        
+        problem = check_folder_writable(self.folder_var.get())
+        if problem:
+            messagebox.showwarning("Папка недоступна", problem + "\n\nНажмите «Изменить…» вверху окна.", parent=self)
+            return
+        
+        # Ограничения демо-режима
+        if self.license_mode == "demo":
+            if len(indexed_urls) > 2:
+                messagebox.showwarning(
+                    "Демо-режим", 
+                    f"В демо-режиме можно обработать только 2 URL.\n"
+                    f"Вы указали: {len(indexed_urls)}\n\n"
+                    f"Будут обработаны только первые 2 ссылки."
+                )
+                indexed_urls = indexed_urls[:2]
+            
+            # Отключаем AI в демо
+            self.config.use_ai_filter = False
+        
+        if self.config.use_ai_filter and not clip_model.is_loaded:
+            if not messagebox.askyesno("AI не загружен", "Продолжить без AI?"):
+                return
+        self._save()
+        self.stop_event.clear()
+        self.progress.set(0)
+        self.stats = DownloadStats()
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        for row_idx, _ in indexed_urls:
+            self.url_list.set_status(row_idx, "pending")
+        self.set_status("🚀 Начинаю работу...")
+        self.log(f"🚀 Запуск: {len(indexed_urls)} URL")
+        self.worker = Thread(target=self._run, args=(indexed_urls,), daemon=True)
+        self.worker.start()
+    
+    def _run(self, indexed_urls: List[Tuple[int, str]]):
+        self.last_folder = None
+        self.total_saved_session = 0
+        for n, (idx, url) in enumerate(indexed_urls):
+            if self.stop_event.is_set():
+                break
+            
+            site = detect_site(url)
+            site_names = {
+                "autoscout24": "AutoScout24",
+                "otomoto": "Otomoto",
+                "mobile_de": "Mobile.de",
+                "autoplius": "Autoplius.lt",
+                "openlane": "Openlane.eu"
+            }
+            site_name = site_names.get(site, "Unknown")
+            
+            self.queue.put(("url_status", idx, "running"))
+            self.queue.put(("status", f"🌐 Объявление {n+1} из {len(indexed_urls)} — открываю страницу..."))
+            self.queue.put(("log", f"🔗 [{n+1}/{len(indexed_urls)}] {site_name}: {url[:40]}..."))
+            
+            driver = None
+            try:
+                # Раньше здесь был HEAD-запрос, который многие сайты блокируют
+                # (Cloudflare, otomoto) — из-за этого рабочие ссылки помечались
+                # как "Недоступен". Теперь проверка нефатальная: браузер сам покажет.
+                try:
+                    requests.get(url, timeout=10, stream=True,
+                                 headers={"User-Agent": USER_AGENT}).close()
+                except Exception:
+                    self.queue.put(("log", "⚠️ Быстрая проверка не прошла — пробую через браузер..."))
+                
+                # Для openlane.eu используем undetected драйвер (Cloudflare защита)
+                if site == "openlane":
+                    self.queue.put(("log", "🛡️ Обход Cloudflare..."))
+                    driver = create_driver_undetected(self.config.headless, self.config.proxy or None)
+                else:
+                    driver = create_driver(self.config.headless, self.config.proxy or None)
+                driver.set_page_load_timeout(60)
+                
+                try:
+                    driver.get(url)
+                except TimeoutException:
+                    self.queue.put(("log", "⏱ Таймаут"))
+                    self.queue.put(("url_status", idx, "error"))
+                    continue
+                
+                try:
+                    WebDriverWait(driver, 20).until(
+                        lambda d: d.execute_script("return document.readyState") == "complete"
+                    )
+                except:
+                    pass
+                
+                time.sleep(self.config.pause)
+                
+                # Извлечение информации
+                self.queue.put(("status", f"📝 Объявление {n+1} из {len(indexed_urls)} — читаю данные об авто..."))
+                self.queue.put(("log", "📝 Извлечение информации..."))
+                
+                extractor = CarDataExtractor(driver, url)
+                car_info = extractor.extract()
+                
+                # Папка по названию объявления
+                if car_info.title:
+                    folder = get_folder_name_from_title(car_info.title, self.config.save_folder)
+                    self.queue.put(("log", f"🚗 {car_info.title}"))
+                else:
+                    folder = get_folder_name(url, self.config.save_folder)
+                
+                if car_info.price:
+                    self.queue.put(("log", f"💰 {car_info.price}"))
+                
+                # Сохранение информации
+                try:
+                    short_file, full_file = extractor.save_to_file(car_info, folder)
+                    if short_file:
+                        self.queue.put(("log", f"📄 {Path(short_file).name}"))
+                    if full_file:
+                        self.queue.put(("log", f"📄 {Path(full_file).name}"))
+                except Exception as e:
+                    self.queue.put(("log", f"⚠️ Ошибка сохранения данных: {str(e)[:40]}"))
+                
+                # Сбор и загрузка изображений
+                self.queue.put(("status", f"🔍 Объявление {n+1} из {len(indexed_urls)} — ищу фотографии..."))
+                collector = Collector(driver, url, self.config, lambda t, m: self.queue.put((t, m)))
+                found = collector.collect()
+                
+                if not found:
+                    self.queue.put(("log", "⚠️ Нет изображений"))
+                    self.queue.put(("url_status", idx, "error"))
+                    continue
+                
+                downloader = Downloader(
+                    self.config, 
+                    lambda t, *a: self.queue.put((t, *a)),
+                    demo_mode=(self.license_mode == "demo")
+                )
+                self.current_downloader = downloader  # чтобы "Стоп" останавливал загрузку
+                self.queue.put(("status", f"📥 Объявление {n+1} из {len(indexed_urls)} — скачиваю {len(found)} фото..."))
+                if self.stop_event.is_set():
+                    break
+                saved = downloader.download(found, folder)
+                self.current_downloader = None
+                self.queue.put(("stats", downloader.stats))
+                
+                if saved:
+                    self.queue.put(("log", f"✅ Сохранено: {saved} фото → {Path(folder).name}"))
+                    self.queue.put(("url_status", idx, "success"))
+                    self.last_folder = folder
+                    self.total_saved_session += saved
+                else:
+                    self.queue.put(("log", "⚠️ Нет подходящих фото"))
+                    self.queue.put(("url_status", idx, "error"))
+                    
+            except Exception as e:
+                self.queue.put(("log", f"❌ {str(e)[:60]}"))
+                self.queue.put(("url_status", idx, "error"))
+                logger.exception(f"Error processing {url}")
+            finally:
+                if driver:
+                    try:
+                        driver.quit()
+                    except:
+                        pass
+        
+        self.queue.put(("finished", None))
+    
+    def _on_finished(self):
+        self.start_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        self.progress.set(1.0)
+        total = getattr(self, "total_saved_session", 0)
+        if total:
+            self.set_status(f"✅ Готово! Скачано {total} фото — папка с ними открыта")
+        else:
+            self.set_status("⚠️ Не удалось скачать фото — проверьте ссылки (наведите на ⚠️ рядом со строкой)")
+        self.log("🏁 Готово!")
+        snap = self.stats.snapshot()
+        self.log(f"📊 🚗 {snap['exterior_count']} экстерьер, 🪑 {snap['interior_count']} салон")
+        # Автооткрытие папки с результатом — менеджеру не нужно её искать
+        if total and self.config.auto_open_folder:
+            folder = getattr(self, "last_folder", None)
+            if folder and Path(folder).exists():
+                # если качали несколько объявлений — открываем общую папку дня
+                target = Path(folder).parent if len([e for e in self.url_list.entries if e["entry"].get().strip()]) > 1 else Path(folder)
+                open_folder(str(target))
+        if self.config.sound_notification and sys.platform == "win32":
+            try:
+                import winsound
+                winsound.MessageBeep()
+            except:
+                pass
+    
+    def stop(self):
+        self.stop_event.set()
+        # Останавливаем и текущую загрузку фото, а не только переход к следующему URL
+        dl = getattr(self, "current_downloader", None)
+        if dl:
+            try:
+                dl.stop()
+            except Exception:
+                pass
+        self.set_status("🛑 Останавливаю... уже скачанные фото сохранены")
+        self.log("🛑 Остановка...")
+        self.stop_btn.configure(state="disabled")
+
+
+# ═══════════════════════════════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════════════════════════════
+
+def run_selftest() -> int:
+    """Проверка сборки на конвейере: модель AI грузится, главное окно строится.
+    Результат пишется в файл — у оконной программы нет консоли."""
+    out = Path(os.environ.get("TEMP", ".")) / "photograbber_selftest.txt"
+    shot = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--shot=")), "")
+    try:
+        ok, missing = clip_model.check_files()
+        if not ok:
+            raise RuntimeError(f"нет файлов модели: {missing}")
+        if not clip_model.load():
+            raise RuntimeError(f"модель не загрузилась: {clip_model.load_error}")
+        is_car, cat, conf = clip_model.is_car_photo(Image.new("RGB", (640, 480), (120, 130, 140)), "any", 0.7)
+        ctk.set_appearance_mode("dark")
+        app = App(license_mode="licensed", selftest=True)
+        for _ in range(12):
+            app.update()
+            time.sleep(0.1)
+        if shot:
+            try:
+                from PIL import ImageGrab
+                x, y = app.winfo_rootx(), app.winfo_rooty()
+                ImageGrab.grab(bbox=(x, y, x + app.winfo_width(), y + app.winfo_height())).save(shot)
+            except Exception as e:
+                logger.warning(f"selftest: снимок окна не сделан: {e}")
+        app.destroy()
+        out.write_text(f"OK {VERSION} {EDITION} ai=1 installed={int(INSTALLED)}", encoding="utf-8")
+        return 0
+    except Exception as e:
+        out.write_text(f"FAIL {VERSION} {EDITION}: {e}\n{traceback.format_exc()}", encoding="utf-8")
+        return 1
+
+
+def main():
+    global LICENSE_MODE
+    
+    if "--selftest" in sys.argv:
+        sys.exit(run_selftest())
+    
+    # Проверка на повторный запуск (Windows). После тихого обновления установщик запускает
+    # программу сам, а старая копия могла ещё не закрыться — ждём до 5 секунд.
+    if sys.platform == "win32":
+        already = False
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            for _ in range(20):
+                handle = k32.CreateMutexW(None, False, "PhotoGrabberPRO_Mutex")
+                already = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+                if not already:
+                    break
+                k32.CloseHandle(handle)
+                time.sleep(0.25)
+        except Exception:
+            already = False
+        if already:
+            messagebox.showwarning("Photo Grabber PRO", "Программа уже запущена.")
+            sys.exit(0)
+    
+    # Устанавливаем тему
+    ctk.set_appearance_mode("dark")
+    
+    # Заставка с фоном fon.webp — только если файл фона есть
+    try:
+        if load_background_image((8, 8)) is None:
+            raise FileNotFoundError("фон не найден — без заставки")
+        _root = ctk.CTk()
+        _root.withdraw()
+        _sp = SplashScreen(_root, duration=2000)
+        _root.after(2100, _root.quit)
+        _root.mainloop()
+        try:
+            _root.destroy()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.info(f"Заставка не показана: {e}")
+    
+    if AUTH_ENABLED:
+        logger.info("Запуск окна авторизации...")
+        auth_window = AuthWindow()
+        auth_window.mainloop()
+        
+        LICENSE_MODE = auth_window.get_result()
+        logger.info(f"Результат авторизации: {LICENSE_MODE}")
+        
+        if LICENSE_MODE == "none":
+            logger.info("Пользователь закрыл окно авторизации")
+            sys.exit(0)
+    else:
+        # Версия без авторизации: сразу полный режим (для своих менеджеров)
+        LICENSE_MODE = "licensed"
+        logger.info("Авторизация отключена — запуск в полном режиме")
+    
+    # Запускаем основное приложение
+    logger.info(f"Запуск приложения в режиме: {LICENSE_MODE}")
+    app = App(license_mode=LICENSE_MODE)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        logger.error(f"Fatal: {e}")
+        traceback.print_exc()
+        messagebox.showerror("Ошибка", str(e))
