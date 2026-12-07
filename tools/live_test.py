@@ -20,7 +20,7 @@ OUT = ROOT / "out_live"
 OUT.mkdir(exist_ok=True)
 
 SITES = {
-    "autoscout24": ("https://www.autoscout24.de/lst?sort=age&desc=1&atype=C", r"autoscout24\.de/angebote/"),
+    "autoscout24": ("https://www.autoscout24.de/lst?sort=age&desc=1&atype=C", r"autoscout24\.de/(angebote|smyle/angebote)/[^/?#]+"),
     "otomoto": ("https://www.otomoto.pl/osobowe", r"otomoto\.pl/osobowe/oferta/"),
     "autoplius": ("https://autoplius.lt/skelbimai/naudoti-automobiliai", r"autoplius\.lt/skelbimai/[^?]+-\d+\.html"),
     "mobile_de": ("https://suchen.mobile.de/fahrzeuge/search.html?isSearchRequest=true&s=Car&vc=Car&sb=doc&od=down",
@@ -58,6 +58,33 @@ def expected_photo_count(driver, site):
     except Exception:
         return None
     return None
+
+
+def probe_sizes(session, site, url, fallback):
+    """Which address gives the biggest picture? Tries the address we use, the page one, and size variants."""
+    from io import BytesIO
+    variants = {"used": url, "page": fallback}
+    if site == "otomoto":
+        for s in ("1280x0", "1920x0", "2560x0", "4000x0", "1920x1080"):
+            variants[f";s={s}"] = f"{url};s={s}"
+    if site == "autoscout24":
+        for s in ("1280x960", "1920x1080", "2560x1920"):
+            variants[f"/{s}.jpg"] = f"{url}/{s}.jpg"
+            variants[f"/{s}.webp"] = f"{url}/{s}.webp"
+    result = {}
+    for name, u in variants.items():
+        if not u:
+            continue
+        try:
+            r = session.get(u, timeout=20)
+            if r.ok:
+                im = Image.open(BytesIO(r.content))
+                result[name] = f"{im.size[0]}x{im.size[1]} {im.format} {len(r.content) // 1024}KB"
+            else:
+                result[name] = f"HTTP {r.status_code}"
+        except Exception as e:
+            result[name] = f"{type(e).__name__}"
+    return result
 
 
 def contact_sheet(folder: Path, dest: Path):
@@ -123,6 +150,8 @@ def run_listing(driver, site, url, tag, cfg):
                exterior=snap["exterior_count"], interior=snap["interior_count"],
                seconds=round(time.time() - t0, 1))
     rec["sizes"] = sorted({f.stem.split("_")[-1] for f in folder.glob("photo_*.jpg")})
+    if found:
+        rec["size_probe"] = probe_sizes(pipe.session, site, found[0], collector.fallbacks.get(found[0]))
     contact_sheet(folder, OUT / f"{tag}_sheet.jpg")
     (OUT / f"{tag}_log.txt").write_text("\n".join(str(x) for x in lines), encoding="utf-8")
     return rec
@@ -148,14 +177,33 @@ def main():
             driver.set_page_load_timeout(60)
             driver.get(search_url)
             time.sleep(4)
+            entry["search_blocked_hidden"] = pg.page_blocked(driver)
+            if entry["search_blocked_hidden"]:
+                # same fallback as the program: reopen in a visible window, give the check time to pass
+                driver.quit()
+                driver = pg.create_driver(False, None)
+                driver.set_page_load_timeout(60)
+                driver.get(search_url)
+                for _ in range(15):
+                    time.sleep(2)
+                    if not pg.page_blocked(driver):
+                        break
+                entry["search_blocked_visible"] = pg.page_blocked(driver)
             pg.close_cookies(driver)
-            time.sleep(1)
-            entry["search_blocked"] = pg.page_blocked(driver)
+            links = []
+            for step in range(10):
+                links = find_listings(driver, pattern)
+                if links:
+                    break
+                driver.execute_script("window.scrollBy(0, 900)")
+                time.sleep(2)
             entry["search_title"] = driver.title
-            links = find_listings(driver, pattern)
             entry["links_found"] = len(links)
             if not links:
                 driver.save_screenshot(str(OUT / f"{site}_search.png"))
+                hrefs = driver.execute_script(
+                    "return Array.from(document.querySelectorAll('a[href]')).map(a => a.href)") or []
+                entry["href_samples"] = sorted({h.split("?")[0] for h in hrefs})[:60]
             for i, link in enumerate(links[:PER_SITE], 1):
                 try:
                     rec = run_listing(driver, site, link, f"{site}_{i}", cfg)
