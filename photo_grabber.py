@@ -995,6 +995,19 @@ def phash64(img: Image.Image) -> int:
     return int("".join("1" if b else "0" for b in bits), 2)
 
 
+def parse_price_text(text: str) -> str:
+    """«€ 38.888,-» -> «€ 38888», «12 500 €» -> «€ 12500». Пустая строка, если цены нет."""
+    text = (text or "").replace("\xa0", " ").replace(" ", " ")
+    m = re.search(r"([€$£])\s*(\d[\d.,' ]*)|(\d[\d.,' ]*)\s*([€$£])", text)
+    if not m:
+        return ""
+    currency = m.group(1) or m.group(4)
+    amount = (m.group(2) or m.group(3)).strip()
+    amount = re.sub(r"[.,]\d{1,2}$", "", amount)  # копейки/центы
+    digits = re.sub(r"\D", "", amount)
+    return f"{currency} {digits}" if digits else ""
+
+
 def safe_slug(name: str, maxlen=80) -> str:
     if not name:
         return "site"
@@ -1077,9 +1090,11 @@ def normalize_url(url: str, base: str = "") -> str:
         # Otomoto / OLX CDN: ...files/xxxx;s=320x240 -> убираем ;s=WxH,
         # получаем оригинал И схлопываем все размерные варианты одного фото в один URL
         if "apollo.olxcdn.com" in domain or "olxcdn" in domain:
-            clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
-            clean = re.sub(r';s=\d+x\d+', '', clean)
-            return clean
+            # Адрес без размера отдаёт уменьшенную картинку 1000 px. С размером «2560x0» CDN отдаёт
+            # оригинал (больше оригинала не растягивает). Все варианты одного фото дают один адрес.
+            if parsed.path.endswith("/image"):
+                return urlunparse((scheme, parsed.netloc, parsed.path, "s=2560x0", "", ""))
+            return urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
         
         # Для других сайтов
         clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
@@ -1529,46 +1544,19 @@ class CarDataExtractor:
             return ""
     
     def _extract_autoscout_price(self) -> str:
-        """Извлекает цену AutoScout24"""
+        """Цена AutoScout24. Рядом с ценой стоит сноска-цифра (€ 38.888¹) — её отбрасываем,
+        иначе она приклеивается к сумме."""
         try:
-            try:
-                price_elem = self.driver.find_element(
-                    By.CSS_SELECTOR, "[class*='PriceInfo_price']"
-                )
-                price_text = self.driver.execute_script("""
-                    var elem = arguments[0];
-                    var text = '';
-                    for (var i = 0; i < elem.childNodes.length; i++) {
-                        if (elem.childNodes[i].nodeType === Node.TEXT_NODE) {
-                            text += elem.childNodes[i].textContent;
-                        }
-                    }
-                    return text.trim();
-                """, price_elem)
-                
-                if price_text:
-                    price_text = price_text.replace('\xa0', '').replace(' ', '')
-                    price_text = re.sub(r'([€$£])(\d)', r'\1 \2', price_text)
-                    return price_text
-            except:
-                pass
-            
-            try:
-                price_elem = self.driver.find_element(
-                    By.CSS_SELECTOR, "[class*='PriceInfo_price']"
-                )
-                price_text = price_elem.text.strip()
-                price_text = price_text.replace('\xa0', '').replace(' ', '')
-                match = re.search(r'([€$£])\s*([\d,.]+)', price_text)
-                if match:
-                    currency = match.group(1)
-                    amount = match.group(2).replace(',', '').replace('.', '')
-                    return f"{currency} {amount}"
-            except:
-                pass
-        except:
-            pass
-        return ""
+            raw = self.driver.execute_script("""
+                var el = document.querySelector("[class*='PriceInfo_price'], [data-testid='price-section'] [class*='price']");
+                if (!el) return '';
+                var copy = el.cloneNode(true);
+                copy.querySelectorAll('sup, sub, button, a').forEach(function(n) { n.remove(); });
+                return copy.textContent || '';
+            """) or ""
+            return parse_price_text(raw)
+        except Exception:
+            return ""
     
     def _extract_autoscout_overview(self) -> Dict[str, str]:
         """Извлекает краткую информацию AutoScout24"""
@@ -3882,7 +3870,47 @@ class Collector:
         if self.site == "autoscout24":
             try:
                 self.cb("log", "🔍 AutoScout24: галерея объявления...")
-                js_urls = self.driver.execute_script(r"""
+                # Карусель на странице держит в разметке только 2–3 соседних фото, остальные
+                # подгружает при листании. Полный список лежит в данных страницы (__NEXT_DATA__).
+                json_urls = self.driver.execute_script(r"""
+                    var el = document.getElementById('__NEXT_DATA__');
+                    if (!el) return [];
+                    var data;
+                    try { data = JSON.parse(el.textContent); } catch (e) { return []; }
+                    function urlsOf(list) {
+                        var out = [];
+                        (list || []).forEach(function(item) {
+                            if (typeof item === 'string') { out.push(item); return; }
+                            if (item && typeof item === 'object') {
+                                for (var k in item) {
+                                    if (typeof item[k] === 'string' && item[k].indexOf('listing-images') !== -1) { out.push(item[k]); break; }
+                                }
+                            }
+                        });
+                        return out.filter(function(u) { return u.indexOf('autoscout24') !== -1; });
+                    }
+                    var details = ((data.props || {}).pageProps || {}).listingDetails || {};
+                    var own = urlsOf(details.images);
+                    if (own.length) return own;
+                    // запасной путь: самый длинный список images, но не из блоков рекомендаций
+                    var best = [];
+                    (function walk(node, key) {
+                        if (Array.isArray(node)) {
+                            if (key === 'images') { var u = urlsOf(node); if (u.length > best.length) best = u; }
+                            node.forEach(function(n) { walk(n, ''); });
+                        } else if (node && typeof node === 'object') {
+                            for (var k in node) {
+                                if (/recommend|similar|related/i.test(k)) continue;
+                                walk(node[k], k);
+                            }
+                        }
+                    })(data, '');
+                    return best;
+                """) or []
+                if json_urls:
+                    found.extend(json_urls)
+                    self.cb("log", f"  ✅ Данные страницы: {len(json_urls)} фото")
+                js_urls = [] if json_urls else self.driver.execute_script(r"""
                     var urls = [];
                     var sel = "[class*='image-gallery'] img, [class*='ImageGallery'] img, " +
                               "[data-testid*='gallery'] img, [class*='Gallery'] img, " +

@@ -65,13 +65,16 @@ def probe_sizes(session, site, url, fallback):
     from io import BytesIO
     variants = {"used": url, "page": fallback}
     if site == "otomoto":
-        for s in ("1280x0", "1920x0", "2560x0", "4000x0", "1920x1080"):
-            variants[f";s={s}"] = f"{url};s={s}"
+        base = url.split(";")[0]
+        variants["no size"] = base
+        for tail in (";s=2560x0;q=95", ";s=0x0", ";s=2048x0"):
+            variants[tail] = base + tail
+        variants["page tail"] = None
     if site == "autoscout24":
         for s in ("1280x960", "1920x1080", "2560x1920"):
             variants[f"/{s}.jpg"] = f"{url}/{s}.jpg"
             variants[f"/{s}.webp"] = f"{url}/{s}.webp"
-    result = {}
+    result = {"page_tail": (fallback or "")[-40:]}
     for name, u in variants.items():
         if not u:
             continue
