@@ -8,6 +8,8 @@ on:
     paths-ignore:
       - version.json
       - README.md
+      - tools/live_test.py
+      - .github/workflows/live-test.yml
   workflow_dispatch:
 
 permissions:

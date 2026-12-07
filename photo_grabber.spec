@@ -10,7 +10,8 @@ edition = os.environ.get("PG_EDITION", "pro")
 folder = "PhotoGrabberFree" if edition == "free" else "PhotoGrabber"
 
 datas, binaries, hiddenimports = [], [], []
-for pkg in ("customtkinter", "CTkToolTip", "onnxruntime"):
+# selenium: its bundled Selenium Manager picks the right driver for Chrome/Edge
+for pkg in ("customtkinter", "CTkToolTip", "onnxruntime", "selenium"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

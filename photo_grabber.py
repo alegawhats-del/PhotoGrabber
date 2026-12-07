@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Callable, Tuple, Set
 from threading import Thread, Event, Lock
 import requests
-from PIL import Image, ImageTk, ImageEnhance, ImageFilter, UnidentifiedImageError
+from PIL import Image, ImageTk, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 import numpy as np
 
 from selenium import webdriver
@@ -42,6 +42,8 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.webdriver.edge.options import Options as EdgeOptions
+from selenium.webdriver.edge.service import Service as EdgeService
 from webdriver_manager.chrome import ChromeDriverManager
 
 # Для обхода Cloudflare защиты (openlane.eu)
@@ -240,7 +242,8 @@ SITE_IMAGE_CDN = {
     "autoplius":   ["autoplius-img", "autoplius.lt"],
     "openlane":    ["images.openlane.eu"],
 }
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 DEFAULT_SCROLLS = 10
 DEFAULT_PAUSE = 1.2
 PHOTO_BASE_DIR = Path.home() / "Pictures" / "PhotoGrabber"
@@ -1169,74 +1172,166 @@ def open_folder(path: str):
 # SELENIUM
 # ═══════════════════════════════════════════════════════════════
 
-_driver_path = None
-_driver_lock = Lock()
-
-def get_driver_path() -> str:
-    global _driver_path
-    with _driver_lock:
-        if _driver_path is None:
-            _driver_path = ChromeDriverManager().install()
-        return _driver_path
+class BrowserNotFound(Exception):
+    """На компьютере нет ни Chrome, ни Edge"""
 
 
-def create_driver(headless=True, proxy=None):
-    opts = Options()
-    opts.add_argument("--disable-blink-features=AutomationControlled")
-    opts.add_argument("--disable-infobars")
-    opts.add_argument("--no-sandbox")
-    opts.add_argument("--disable-dev-shm-usage")
-    opts.add_argument("--disable-gpu")
-    opts.add_argument("--window-size=1920,1080")
-    opts.add_argument(f"user-agent={USER_AGENT}")
-    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-    # Отключаем уведомления
-    opts.add_argument("--disable-notifications")
-    prefs = {"profile.default_content_setting_values.notifications": 2}
-    opts.add_experimental_option("prefs", prefs)
-    
+BROWSER_NAMES = {"chrome": "Google Chrome", "edge": "Microsoft Edge"}
+
+
+def find_browsers() -> List[Tuple[str, str]]:
+    """Установленные браузеры в порядке предпочтения: Chrome, затем Edge.
+    Edge есть в любой Windows 10/11, поэтому без Chrome программа работает через него."""
+    found = []
+    if sys.platform == "win32":
+        roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LocalAppData")]
+        for kind, rel in (("chrome", r"Google\Chrome\Application\chrome.exe"),
+                          ("edge", r"Microsoft\Edge\Application\msedge.exe")):
+            for root in roots:
+                if root and (Path(root) / rel).exists():
+                    found.append((kind, str(Path(root) / rel)))
+                    break
+    else:
+        import shutil
+        for kind, names in (("chrome", ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")),
+                            ("edge", ("microsoft-edge", "microsoft-edge-stable"))):
+            for name in names:
+                path = shutil.which(name)
+                if path:
+                    found.append((kind, path))
+                    break
+    return found
+
+
+def _browser_options(kind: str, binary: str, headless: bool, proxy: Optional[str]):
+    opts = Options() if kind == "chrome" else EdgeOptions()
+    opts.binary_location = binary
+    for arg in ("--disable-blink-features=AutomationControlled", "--disable-infobars", "--no-sandbox",
+                "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1920,1080",
+                "--disable-notifications", "--no-first-run", "--no-default-browser-check"):
+        opts.add_argument(arg)
+    opts.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
+    opts.add_experimental_option("prefs", {"profile.default_content_setting_values.notifications": 2})
     if headless:
         opts.add_argument("--headless=new")
     if proxy:
         opts.add_argument(f"--proxy-server={proxy}")
-    svc = Service(get_driver_path())
-    drv = webdriver.Chrome(service=svc, options=opts)
-    drv.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-    })
+    return opts
+
+
+def _start_browser(kind: str, opts):
+    """Драйвер под установленную версию браузера подбирает Selenium сам;
+    если не вышло — пробуем webdriver-manager."""
+    no_window = 0x08000000 if sys.platform == "win32" else 0  # без чёрного окна консоли
+    service_cls, driver_cls = (Service, webdriver.Chrome) if kind == "chrome" else (EdgeService, webdriver.Edge)
+    try:
+        svc = service_cls()
+        svc.creation_flags = no_window
+        return driver_cls(service=svc, options=opts)
+    except Exception as first:
+        logger.warning(f"{kind}: Selenium Manager не запустил браузер: {str(first)[:200]}")
+        if kind == "chrome":
+            path = ChromeDriverManager().install()
+        else:
+            from webdriver_manager.microsoft import EdgeChromiumDriverManager
+            path = EdgeChromiumDriverManager().install()
+        svc = service_cls(path)
+        svc.creation_flags = no_window
+        return driver_cls(service=svc, options=opts)
+
+
+def _finish_driver(drv, kind: str, headless: bool):
+    """Убираем признаки автоматизации и запоминаем настоящий User-Agent браузера"""
+    try:
+        drv.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        })
+    except Exception:
+        pass
+    ua = ""
+    try:
+        ua = drv.execute_script("return navigator.userAgent") or ""
+        if "Headless" in ua:
+            # скрытый браузер представляется как «HeadlessChrome» — сайты режут его первым делом
+            ua = ua.replace("Headless", "")
+            drv.execute_cdp_cmd("Network.setUserAgentOverride", {"userAgent": ua})
+    except Exception:
+        pass
+    drv.pg_user_agent = ua or USER_AGENT
+    drv.pg_browser = kind
+    drv.pg_headless = headless
     return drv
 
 
+def create_driver(headless=True, proxy=None):
+    browsers = find_browsers()
+    if not browsers:
+        raise BrowserNotFound()
+    errors = []
+    for kind, binary in browsers:
+        try:
+            drv = _start_browser(kind, _browser_options(kind, binary, headless, proxy))
+            return _finish_driver(drv, kind, headless)
+        except Exception as e:
+            logger.warning(f"Не удалось запустить {BROWSER_NAMES[kind]}: {e}")
+            errors.append(f"{BROWSER_NAMES[kind]}: {str(e).splitlines()[0][:120]}")
+    raise RuntimeError("Браузер не запустился. " + " | ".join(errors))
+
+
 def create_driver_undetected(headless=True, proxy=None):
-    """Создаёт драйвер с обходом Cloudflare (для openlane.eu и др.)"""
-    if not UC_AVAILABLE:
-        logging.warning("undetected-chromedriver не установлен, используем обычный драйвер")
+    """Драйвер для сайтов с защитой Cloudflare (openlane.eu). Работает только с Chrome;
+    без Chrome или при ошибке — обычный драйвер."""
+    has_chrome = any(kind == "chrome" for kind, _ in find_browsers())
+    if not UC_AVAILABLE or not has_chrome:
         return create_driver(headless, proxy)
-    
     try:
         options = uc.ChromeOptions()
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--window-size=1920,1080")
-        options.add_argument("--disable-notifications")
-        
+        for arg in ("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                    "--window-size=1920,1080", "--disable-notifications"):
+            options.add_argument(arg)
         if proxy:
             options.add_argument(f"--proxy-server={proxy}")
-        
-        # undetected-chromedriver автоматически обходит детекцию
-        drv = uc.Chrome(
-            options=options,
-            headless=headless,
-            use_subprocess=True,
-            version_main=None  # Автоопределение версии Chrome
-        )
-        
-        logging.info("✅ Undetected Chrome драйвер создан")
-        return drv
+        drv = uc.Chrome(options=options, headless=headless, use_subprocess=True, version_main=None)
+        return _finish_driver(drv, "chrome", headless)
     except Exception as e:
-        logging.warning(f"Ошибка создания undetected драйвера: {e}, используем обычный")
+        logger.warning(f"undetected-chromedriver не запустился: {e} — обычный драйвер")
         return create_driver(headless, proxy)
+
+
+BLOCK_MARKERS = (
+    "just a moment", "attention required", "access denied", "zugriff verweigert", "zugriff gesperrt",
+    "verify you are human", "are you a human", "are you a robot", "pardon our interruption",
+    "checking your browser", "unusual traffic", "request blocked", "captcha", "bot protection",
+    "подтвердите, что вы не робот", "sprawdzamy", "nie jesteś robotem",
+)
+
+
+def page_blocked(driver) -> bool:
+    """Сайт показал заглушку «вы робот» вместо объявления.
+    Смотрим заголовок и видимый текст; на настоящем объявлении текста много."""
+    try:
+        title = (driver.title or "").lower()
+        body = (driver.execute_script(
+            "return document.body ? document.body.innerText.slice(0, 3000) : ''") or "").lower()
+    except Exception:
+        return False
+    if any(m in title for m in BLOCK_MARKERS):
+        return True
+    return len(body) < 700 and any(m in body for m in BLOCK_MARKERS)
+
+
+def unique_folder(path: str) -> str:
+    """Каждое объявление — в свою папку. Если папка с таким именем уже занята
+    (то же объявление скачивают повторно или у двух авто одинаковый заголовок) — добавляем номер."""
+    p = Path(path)
+    if not p.exists() or not any(p.iterdir()):
+        return str(p)
+    n = 2
+    while True:
+        cand = p.with_name(f"{p.name} ({n})")
+        if not cand.exists() or not any(cand.iterdir()):
+            return str(cand)
+        n += 1
 
 
 def close_cookies(driver):
@@ -3184,275 +3279,209 @@ class CarDataExtractor:
 # ═══════════════════════════════════════════════════════════════
 
 class Pipeline:
+    """Скачивает фото объявления и сохраняет только уникальные.
+
+    Фото обрабатываются строго в порядке галереи, поэтому photo_001 — это первое фото
+    объявления. Дубликаты ловятся дважды: по содержимому файла (SHA-256) и по картинке
+    (перцептивный хеш) — второе отсекает то же фото в другом размере или сжатии.
+    Из двух одинаковых остаётся то, у которого больше разрешение."""
+
+    PHASH_MAX_DISTANCE = 5
+
     def __init__(self, config: AppConfig, callback: Callable = None):
         self.config = config
         self.cb = callback or (lambda *a: None)
-        
-        self.cache = LRUCache(config.cache_size_mb)
-        
         self.session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(
-            pool_connections=20, pool_maxsize=20, max_retries=2
-        )
+        adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=2)
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
-        self.session.headers["User-Agent"] = USER_AGENT
-        
-        self.dl_queue: Queue = Queue()
-        self.proc_queue: Queue = Queue()
-        self.result_queue: Queue = Queue()
-        
         self.stop = Event()
         self.stats = DownloadStats()
-        self._workers: List[Thread] = []
-        self._hashes_lock = Lock()
-        self._phashes: list = []
-    
+        self.max_photos = 0
+        self.fallbacks: Dict[str, str] = {}
+
     def log(self, msg: str):
         self.cb("log", msg)
-    
-    def _dl_worker(self):
-            while not self.stop.is_set():
-                try:
-                    url = self.dl_queue.get(timeout=0.5)
-                except Empty:
-                    continue
-                if url is None:
-                    break
-                try:
-                    cached = self.cache.get(url)
-                    if cached:
-                        self.proc_queue.put((url, cached, "cached"))
-                    else:
-                        # Специальные заголовки для разных сайтов
-                        headers = {"User-Agent": USER_AGENT}
-                        
-                        # Для Mobile.de добавляем referer и другие заголовки
-                        # Для Mobile.de и classistatic.de добавляем заголовки
-                        if "mobile.de" in url.lower() or "classistatic.de" in url.lower():
-                            headers["Referer"] = "https://www.mobile.de/"
-                            headers["Accept"] = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
-                            headers["Accept-Language"] = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
-                            headers["Sec-Fetch-Dest"] = "image"
-                            headers["Sec-Fetch-Mode"] = "no-cors"
-                            headers["Sec-Fetch-Site"] = "same-site"
-                        
-                        # Для Openlane CDN
-                        elif "openlane.eu" in url.lower() or "images.openlane.eu" in url.lower():
-                            headers["Referer"] = "https://www.openlane.eu/"
-                            headers["Accept"] = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
-                            headers["Accept-Language"] = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
-                            headers["Sec-Fetch-Dest"] = "image"
-                            headers["Sec-Fetch-Mode"] = "no-cors"
-                            headers["Sec-Fetch-Site"] = "cross-site"
-                        
-                        r = self.session.get(url, timeout=REQUEST_TIMEOUT, headers=headers)
-                        r.raise_for_status()
-                        content = r.content
-                        self.cache.put(url, content)
-                        self.proc_queue.put((url, content, "ok"))
-                except Exception as e:
-                    self.proc_queue.put((url, None, str(e)))
-    
-    def _proc_worker(self, folder: str, hashes: Set[str]):
-        while not self.stop.is_set():
+
+    def _fetch(self, url: str) -> bytes:
+        """Сначала полноразмерный адрес; если сервер его не отдал — адрес, который был на странице"""
+        last = None
+        for candidate in (url, self.fallbacks.get(url)):
+            if not candidate or self.stop.is_set():
+                continue
             try:
-                item = self.proc_queue.get(timeout=0.5)
-            except Empty:
-                continue
-            if item is None:
-                break
-            url, content, status = item
-            if content is None:
-                self.stats.inc_errors()
-                self.result_queue.put((url, False, f"error: {status}"))
-                continue
-            
-            # Проверка лимита фото для демо
-            if self.max_photos > 0 and self.stats.saved >= self.max_photos:
-                self.result_queue.put((url, False, "demo_limit"))
-                continue
-            
-            try:
-                h = hashlib.sha256(content).hexdigest()
-                with self._hashes_lock:
-                    if h in hashes:
-                        self.stats.inc_duplicates()
-                        self.result_queue.put((url, False, "duplicate"))
-                        continue
-                    hashes.add(h)
-                
-                if not self.config.skip_validation:
-                    ok, msg = validate_image(content)
-                    if not ok:
-                        self.stats.inc_filtered_size()
-                        self.result_queue.put((url, False, f"size: {msg}"))
-                        continue
-                
-                img = Image.open(BytesIO(content)).convert("RGB")
-                
-                # Перцептивный дубликат: то же фото в другом размере/сжатии.
-                # SHA256 такое не ловит (байты разные) — из-за этого раньше
-                # сохранялись копии одной фотографии в нескольких размерах.
-                try:
-                    ph = phash64(img)
-                    with self._hashes_lock:
-                        if any(bin(ph ^ old).count("1") <= 5 for old in self._phashes):
-                            self.stats.inc_duplicates()
-                            self.result_queue.put((url, False, "duplicate (visual)"))
-                            continue
-                        self._phashes.append(ph)
-                except Exception:
-                    pass
-                
-                category = "photo"
-                if self.config.use_ai_filter and clip_model.is_loaded:
-                    is_car, category, conf = clip_model.is_car_photo(
-                        img, self.config.ai_filter_type, self.config.ai_threshold
-                    )
-                    if not is_car:
-                        self.stats.inc_filtered_ai()
-                        self.result_queue.put((url, False, f"ai: {conf:.0%}"))
-                        continue
-                    if category == "exterior":
-                        self.stats.inc_exterior()
-                    elif category == "interior":
-                        self.stats.inc_interior()
-                
-                # Добавление водяного знака для демо
+                r = self.session.get(candidate, timeout=REQUEST_TIMEOUT)
+                r.raise_for_status()
+                if not r.content:
+                    raise ValueError("пустой ответ")
+                return r.content
+            except Exception as e:
+                last = e
+        raise last or RuntimeError("остановлено")
+
+    def _save(self, img: Image.Image, content: bytes, fmt: str, untouched: bool, path: Path):
+        if fmt == "JPEG" and untouched:
+            path.write_bytes(content)  # исходный файл как есть — без потери качества на пересжатии
+        else:
+            img.save(str(path), "JPEG", quality=92)
+
+    def _process(self, url: str, content: bytes, folder: str, sha_seen: Set[str], kept: List[dict]) -> str:
+        h = hashlib.sha256(content).hexdigest()
+        if h in sha_seen:
+            self.stats.inc_duplicates()
+            return "duplicate"
+        sha_seen.add(h)
+
+        if not self.config.skip_validation:
+            ok, msg = validate_image(content)
+            if not ok:
+                self.stats.inc_filtered_size()
+                return f"size: {msg}"
+
+        raw = Image.open(BytesIO(content))
+        fmt = raw.format or ""
+        raw.load()
+        img = ImageOps.exif_transpose(raw)
+        untouched = img is raw or img.size == raw.size and raw.getexif().get(0x0112, 1) in (0, 1)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+            untouched = untouched and raw.mode == "RGB"
+        w, ht = img.size
+        area = w * ht
+
+        ph = phash64(img)
+        twin = next((k for k in kept if bin(ph ^ k["phash"]).count("1") <= self.PHASH_MAX_DISTANCE), None)
+        if twin:
+            self.stats.inc_duplicates()
+            if area > twin["area"] * 1.15:
+                # то же фото, но крупнее — меняем сохранённый файл на лучший
+                new_path = Path(folder) / f"photo_{twin['num']:03d}_{twin['category']}_{w}x{ht}.jpg"
                 if self.max_photos > 0:
                     img = self._add_watermark(img)
-                
-                saved_num = self.stats.inc_saved()
-                w, ht = img.size
-                fname = f"photo_{saved_num:03d}_{category}_{w}x{ht}.jpg"
-                fpath = Path(folder) / fname
-                img.save(str(fpath), "JPEG", quality=92)
-                self.result_queue.put((url, True, fname))
-            except Exception as e:
-                self.stats.inc_errors()
-                self.result_queue.put((url, False, f"error: {e}"))
-    
+                    untouched = False
+                self._save(img, content, fmt, untouched, new_path)
+                if twin["path"] != new_path:
+                    try:
+                        twin["path"].unlink()
+                    except OSError:
+                        pass
+                twin.update(path=new_path, area=area)
+                return f"upgraded: {new_path.name}"
+            return "duplicate (visual)"
+
+        category = "photo"
+        if self.config.use_ai_filter and clip_model.is_loaded:
+            is_car, category, conf = clip_model.is_car_photo(img, self.config.ai_filter_type, self.config.ai_threshold)
+            if not is_car:
+                self.stats.inc_filtered_ai()
+                return f"ai: {conf:.0%}"
+            if category == "exterior":
+                self.stats.inc_exterior()
+            elif category == "interior":
+                self.stats.inc_interior()
+
+        if self.max_photos > 0:
+            if self.stats.saved >= self.max_photos:
+                return "demo_limit"
+            img = self._add_watermark(img)
+            untouched = False
+
+        num = self.stats.inc_saved()
+        path = Path(folder) / f"photo_{num:03d}_{category}_{w}x{ht}.jpg"
+        self._save(img, content, fmt, untouched, path)
+        kept.append({"phash": ph, "area": area, "path": path, "num": num, "category": category})
+        return f"saved: {path.name}"
+
     def _add_watermark(self, img: Image.Image) -> Image.Image:
-        """Добавляет водяной знак для демо-режима"""
+        """Полупрозрачный знак DEMO для демо-режима"""
         try:
             from PIL import ImageDraw, ImageFont
-            
-            draw = ImageDraw.Draw(img)
             w, h = img.size
-            
-            text = "DEMO"
-            
-            # Пытаемся использовать крупный шрифт
             try:
                 font = ImageFont.truetype("arial.ttf", min(w, h) // 8)
-            except:
+            except Exception:
                 font = ImageFont.load_default()
-            
-            # Получаем размер текста
-            bbox = draw.textbbox((0, 0), text, font=font)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-            
-            # Позиция по центру
-            x = (w - text_w) // 2
-            y = (h - text_h) // 2
-            
-            # ФИКС: прозрачность работает только через RGBA-слой + alpha_composite,
-            # раньше fill с альфой игнорировался и знак был сплошным
             overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-            odraw = ImageDraw.Draw(overlay)
-            odraw.text((x+2, y+2), text, fill=(0, 0, 0, 90), font=font)      # Тень
-            odraw.text((x, y), text, fill=(255, 255, 255, 130), font=font)   # Текст
-            img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
-            
+            draw = ImageDraw.Draw(overlay)
+            box = draw.textbbox((0, 0), "DEMO", font=font)
+            x, y = (w - (box[2] - box[0])) // 2, (h - (box[3] - box[1])) // 2
+            draw.text((x + 2, y + 2), "DEMO", fill=(0, 0, 0, 90), font=font)
+            draw.text((x, y), "DEMO", fill=(255, 255, 255, 130), font=font)
+            return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+        except Exception:
             return img
-        except:
-            return img
-    
-    def run(self, urls: List[str], folder: str, max_photos: int = 0) -> int:
-        """
-        max_photos: ограничение количества фото (0 = без ограничений)
-        """
+
+    def run(self, urls: List[str], folder: str, max_photos: int = 0, referer: str = "",
+            user_agent: str = "", cookies: Optional[List[dict]] = None,
+            fallbacks: Optional[Dict[str, str]] = None) -> int:
+        """max_photos: ограничение количества фото (0 = без ограничений)"""
         Path(folder).mkdir(parents=True, exist_ok=True)
         self.stats.reset()
         self.stats.start_time = time.time()
-        self.stats.total_found = len(urls)
-        hashes: Set[str] = set()
-        self._phashes: list = []
         self.stop.clear()
-        self._workers.clear()
-        
-        # Ограничение для демо
         self.max_photos = max_photos
-        
-        for i in range(self.config.download_workers):
-            t = Thread(target=self._dl_worker, daemon=True, name=f"DL-{i}")
-            t.start()
-            self._workers.append(t)
-        
-        for i in range(self.config.process_workers):
-            t = Thread(target=self._proc_worker, args=(folder, hashes), daemon=True, name=f"Proc-{i}")
-            t.start()
-            self._workers.append(t)
-        
+        self.fallbacks = fallbacks or {}
+
+        # Качаем так же, как это делает браузер на странице объявления
+        self.session.headers.update({
+            "User-Agent": user_agent or USER_AGENT,
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        })
+        if referer:
+            self.session.headers["Referer"] = referer
+        for c in cookies or []:
+            try:
+                self.session.cookies.set(c["name"], c["value"], domain=c.get("domain"), path=c.get("path", "/"))
+            except Exception:
+                pass
+
         unique = list(dict.fromkeys(urls))
         total = len(unique)
-        self.log(f"📦 Pipeline: {total} URL, {self.config.download_workers} потоков")
-        
-        for url in unique:
-            self.dl_queue.put(url)
-        
-        processed = 0
-        timeout_count = 0
-        max_timeouts = 60
-        
-        while processed < total and not self.stop.is_set():
-            try:
-                url, success, info = self.result_queue.get(timeout=1.0)
-                processed += 1
-                timeout_count = 0
-                if success:
-                    self.log(f"💾 {info}")
-                elif "error" in info.lower():
-                    self.log(f"❌ {info[:50]}")
-                self.cb("progress", processed, total)
-                self.cb("stats", self.stats)
-            except Empty:
-                timeout_count += 1
-                if timeout_count >= max_timeouts:
-                    self.log(f"⚠️ Таймаут, обработано {processed}/{total}")
+        self.stats.total_found = total
+        self.log(f"📦 Загрузка: {total} фото, {self.config.download_workers} потоков")
+
+        sha_seen: Set[str] = set()
+        kept: List[dict] = []
+        pool = ThreadPoolExecutor(max_workers=max(1, self.config.download_workers), thread_name_prefix="DL")
+        futures = [pool.submit(self._fetch, u) for u in unique]
+        try:
+            for i, (url, fut) in enumerate(zip(unique, futures), 1):
+                content = None
+                while not fut.done() and not self.stop.is_set():
+                    time.sleep(0.05)
+                if fut.done() and not fut.cancelled():
+                    try:
+                        content = fut.result()
+                    except Exception as e:
+                        self.stats.inc_errors()
+                        self.log(f"❌ фото {i}: {str(e)[:60]}")
+                if self.stop.is_set():
                     break
-                continue
-        
-        self.shutdown()
+                if content is not None:
+                    try:
+                        result = self._process(url, content, folder, sha_seen, kept)
+                        if result.startswith("saved: "):
+                            self.log(f"💾 {result[7:]}")
+                        elif result.startswith("upgraded: "):
+                            self.log(f"🔁 заменено на версию крупнее: {result[10:]}")
+                        elif result == "demo_limit":
+                            self.cb("progress", total, total)
+                            break
+                    except Exception as e:
+                        self.stats.inc_errors()
+                        self.log(f"❌ фото {i}: {str(e)[:60]}")
+                self.cb("progress", i, total)
+                self.cb("stats", self.stats)
+        finally:
+            for fut in futures:
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+        self.cb("stats", self.stats)
         return self.stats.saved
-    
+
     def shutdown(self):
         self.stop.set()
-        self._drain_queue(self.dl_queue)
-        self._drain_queue(self.proc_queue)
-        for _ in range(self.config.download_workers + 2):
-            try:
-                self.dl_queue.put(None)
-            except:
-                pass
-        for _ in range(self.config.process_workers + 2):
-            try:
-                self.proc_queue.put(None)
-            except:
-                pass
-        for t in self._workers:
-            t.join(timeout=3.0)
-        self._workers.clear()
-        self.cache.clear()
-    
-    def _drain_queue(self, q: Queue):
-        try:
-            while True:
-                q.get_nowait()
-        except Empty:
-            pass
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -3466,6 +3495,7 @@ class Collector:
         self.config = config
         self.cb = callback or (lambda *a: None)
         self.site = detect_site(url)
+        self.fallbacks: Dict[str, str] = {}
     
     def log(self, msg: str):
         self.cb("log", msg)
@@ -3978,6 +4008,7 @@ class Collector:
             cdn_whitelist = SITE_IMAGE_CDN.get(self.site)
             
             result, seen = [], set()
+            self.fallbacks = {}
             filtered_count = 0
             for url in real_urls:  # Используем уже отфильтрованный список
                 norm = normalize_url(url, self.url)
@@ -3994,6 +4025,10 @@ class Collector:
                     continue
                 seen.add(norm)
                 result.append(norm)
+                # адрес, как он был на странице: пригодится, если полноразмерный не откроется
+                original = urljoin(self.url, url.strip())
+                if original.startswith("http") and original != norm:
+                    self.fallbacks[norm] = original
             
             if filtered_count > 0:
                 self.log(f"⚠️ Отфильтровано: {filtered_count} URL")
@@ -4017,9 +4052,9 @@ class Downloader:
         self.pipeline = Pipeline(config, callback)
         self.stats = DownloadStats()
     
-    def download(self, urls: List[str], folder: str) -> int:
+    def download(self, urls: List[str], folder: str, **context) -> int:
         max_photos = 10 if self.demo_mode else 0
-        saved = self.pipeline.run(urls, folder, max_photos)
+        saved = self.pipeline.run(urls, folder, max_photos, **context)
         self.stats = self.pipeline.stats
         return saved
     
@@ -4268,6 +4303,42 @@ def check_folder_writable(path: str) -> str:
         return ""
     except Exception as e:
         return f"В эту папку нельзя записать ({type(e).__name__}). Выберите другую."
+
+
+class NoBrowserDialog(Dialog):
+    """Нет ни Chrome, ни Edge — объясняем по-человечески и даём кнопку"""
+    def __init__(self, master):
+        super().__init__(master, "Нужен браузер", 520, 270)
+        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
+        ctk.CTkLabel(self.card, text="Не найден браузер", font=F(19, "bold"),
+                     text_color=PALETTE["text"]).pack(anchor="w", padx=22, pady=(20, 4))
+        ctk.CTkLabel(self.card, justify="left", font=F(12), text_color=PALETTE["text_dim"],
+                     text="Программа открывает объявления через Google Chrome или Microsoft Edge,\n"
+                          "а на этом компьютере нет ни одного из них.\n\n"
+                          "Установите Chrome — это бесплатно и занимает пару минут,\n"
+                          "потом снова нажмите «Запустить».").pack(anchor="w", padx=22)
+        row = ctk.CTkFrame(self.card, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=(6, 20), side="bottom")
+        ctk.CTkButton(row, text="Закрыть", height=42, width=120, corner_radius=10, font=F(13),
+                      fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                      hover_color=PALETTE["card_inner"], text_color=PALETTE["text"],
+                      command=self._close).pack(side="left")
+        ctk.CTkButton(row, text="Скачать Google Chrome", height=42, corner_radius=10, font=F(13, "bold"),
+                      fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"], text_color="#14161C",
+                      command=self._download).pack(side="right", fill="x", expand=True, padx=(12, 0))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _close(self):
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+    def _download(self):
+        import webbrowser
+        webbrowser.open("https://www.google.com/chrome/")
+        self._close()
 
 
 class UpdateDialog(Dialog):
@@ -4823,8 +4894,19 @@ class App(ctk.CTk):
         else:
             self.title(f"📸 {APP_NAME} v{VERSION}")
         
-        self.geometry("1150x850")
-        self.minsize(950, 750)
+        # Окно подстраивается под экран: на ноутбуке 1366x768 оно не должно уходить за край
+        try:
+            scale = float(self._get_window_scaling())
+        except Exception:
+            scale = 1.0
+        avail_w = int((self.winfo_screenwidth() - 40) / scale)
+        avail_h = int((self.winfo_screenheight() - 90) / scale)
+        win_w, win_h = min(1150, avail_w), min(850, avail_h)
+        self._compact = win_h < 830  # на низком экране меню слева прокручивается
+        x = max(0, int((self.winfo_screenwidth() - win_w * scale) / 2))
+        y = max(0, int((self.winfo_screenheight() - 60 - win_h * scale) / 2))
+        self.geometry(f"{win_w}x{win_h}+{x}+{y}")
+        self.minsize(min(950, win_w), min(640, win_h))
         
         self.config = AppConfig.load()
         ctk.set_appearance_mode("dark")  # премиальная тёмная тема
@@ -4860,6 +4942,13 @@ class App(ctk.CTk):
     
     def _show_welcome(self):
         self.log("Вставьте ссылку на объявление и нажмите «Запустить».")
+        kinds = [kind for kind, _ in find_browsers()]
+        if "chrome" in kinds:
+            self.log("🌐 Браузер: Google Chrome")
+        elif "edge" in kinds:
+            self.log("🌐 Google Chrome не найден — работаю через Microsoft Edge")
+        elif not self.selftest:
+            self.after(900, self._show_no_browser)
         self.log("💡 Наведите мышку на любую кнопку — появится подсказка")
         self.log("─" * 50)
     
@@ -4980,9 +5069,17 @@ class App(ctk.CTk):
         CARD = PALETTE["card_inner"]
         
         # ══════════ SIDEBAR — как в привычной версии: всё сразу видно ══════════
-        side = ctk.CTkFrame(self, width=300, corner_radius=0, fg_color=PALETTE["sidebar"])
-        side.grid(row=0, column=0, sticky="nsew")
-        side.grid_propagate(False)
+        side_box = ctk.CTkFrame(self, width=300, corner_radius=0, fg_color=PALETTE["sidebar"])
+        side_box.grid(row=0, column=0, sticky="nsew")
+        side_box.grid_propagate(False)
+        side_box.pack_propagate(False)
+        if self._compact:
+            side = ctk.CTkScrollableFrame(side_box, corner_radius=0, fg_color="transparent",
+                                          scrollbar_button_color=PALETTE["border"],
+                                          scrollbar_button_hover_color=PALETTE["gold_dim"])
+        else:
+            side = ctk.CTkFrame(side_box, corner_radius=0, fg_color="transparent")
+        side.pack(fill="both", expand=True)
         
         logo = ctk.CTkFrame(side, fg_color="transparent")
         logo.pack(fill="x", padx=20, pady=(18, 10))
@@ -5263,6 +5360,11 @@ class App(ctk.CTk):
         self.config.folder_confirmed = True
         self._save()
         self.log(f"📁 Объявления сохраняются в: {path}")
+    
+    def _show_no_browser(self):
+        self.set_status("⚠️ Не найден браузер — установите Google Chrome")
+        self.log("⚠️ На компьютере нет ни Google Chrome, ни Microsoft Edge")
+        NoBrowserDialog(self)
     
     def _ask_folder_first_run(self):
         FolderDialog(self, self.folder_var.get(), self._set_folder)
@@ -5578,6 +5680,8 @@ class App(ctk.CTk):
                     self.url_list.set_status(item[1], item[2])
                 elif item[0] == "finished":
                     self._on_finished()
+                elif item[0] == "no_browser":
+                    self._show_no_browser()
                 elif item[0] == "ai_loaded":
                     if item[1]:
                         self.ai_status.configure(text="✅ AI готов")
@@ -5632,134 +5736,172 @@ class App(ctk.CTk):
         self.worker = Thread(target=self._run, args=(indexed_urls,), daemon=True)
         self.worker.start()
     
+    def _open_listing(self, driver, url: str, site: str, proxy: Optional[str]):
+        """Открывает объявление. Если сайт принял скрытый браузер за робота — повторяет в обычном
+        окне и при необходимости ждёт, пока человек пройдёт проверку. Возвращает рабочий драйвер."""
+        put = self.queue.put
+        make = create_driver_undetected if site == "openlane" else create_driver
+
+        def load(drv):
+            drv.set_page_load_timeout(60)
+            drv.get(url)
+            try:
+                WebDriverWait(drv, 20).until(lambda d: d.execute_script("return document.readyState") == "complete")
+            except Exception:
+                pass
+            time.sleep(self.config.pause)
+
+        load(driver)
+        if not page_blocked(driver):
+            return driver
+
+        if getattr(driver, "pg_headless", False):
+            put(("log", "🛡️ Сайт не пустил скрытый браузер — открываю обычное окно"))
+            try:
+                driver.quit()
+            except Exception:
+                pass
+            driver = make(False, proxy)
+            self._session_headless = False  # остальные ссылки тоже пойдут в обычном окне
+            load(driver)
+            if not page_blocked(driver):
+                return driver
+
+        put(("status", "🧩 Сайт просит проверку «я не робот» — пройдите её в окне браузера, жду 90 секунд"))
+        put(("log", "🧩 Пройдите проверку в открывшемся окне браузера"))
+        deadline = time.time() + 90
+        while time.time() < deadline and not self.stop_event.is_set():
+            time.sleep(2)
+            if not page_blocked(driver):
+                time.sleep(self.config.pause)
+                return driver
+        self._blocked_driver = driver
+        raise RuntimeError("Сайт закрыл доступ. Попробуйте позже или через прокси")
+
     def _run(self, indexed_urls: List[Tuple[int, str]]):
         self.last_folder = None
         self.total_saved_session = 0
-        for n, (idx, url) in enumerate(indexed_urls):
-            if self.stop_event.is_set():
-                break
-            
-            site = detect_site(url)
-            site_names = {
-                "autoscout24": "AutoScout24",
-                "otomoto": "Otomoto",
-                "mobile_de": "Mobile.de",
-                "autoplius": "Autoplius.lt",
-                "openlane": "Openlane.eu"
-            }
-            site_name = site_names.get(site, "Unknown")
-            
-            self.queue.put(("url_status", idx, "running"))
-            self.queue.put(("status", f"🌐 Объявление {n+1} из {len(indexed_urls)} — открываю страницу..."))
-            self.queue.put(("log", f"🔗 [{n+1}/{len(indexed_urls)}] {site_name}: {url[:40]}..."))
-            
-            driver = None
-            try:
-                # Раньше здесь был HEAD-запрос, который многие сайты блокируют
-                # (Cloudflare, otomoto) — из-за этого рабочие ссылки помечались
-                # как "Недоступен". Теперь проверка нефатальная: браузер сам покажет.
+        self._session_headless = self.config.headless
+        proxy = self.config.proxy or None
+        driver = None
+        driver_kind = None
+        total = len(indexed_urls)
+        site_names = {"autoscout24": "AutoScout24", "otomoto": "Otomoto", "mobile_de": "Mobile.de",
+                      "autoplius": "Autoplius.lt", "openlane": "Openlane.eu"}
+
+        def quit_driver():
+            nonlocal driver, driver_kind
+            if driver:
                 try:
-                    requests.get(url, timeout=10, stream=True,
-                                 headers={"User-Agent": USER_AGENT}).close()
+                    driver.quit()
                 except Exception:
-                    self.queue.put(("log", "⚠️ Быстрая проверка не прошла — пробую через браузер..."))
-                
-                # Для openlane.eu используем undetected драйвер (Cloudflare защита)
-                if site == "openlane":
-                    self.queue.put(("log", "🛡️ Обход Cloudflare..."))
-                    driver = create_driver_undetected(self.config.headless, self.config.proxy or None)
-                else:
-                    driver = create_driver(self.config.headless, self.config.proxy or None)
-                driver.set_page_load_timeout(60)
-                
-                try:
-                    driver.get(url)
-                except TimeoutException:
-                    self.queue.put(("log", "⏱ Таймаут"))
-                    self.queue.put(("url_status", idx, "error"))
-                    continue
-                
-                try:
-                    WebDriverWait(driver, 20).until(
-                        lambda d: d.execute_script("return document.readyState") == "complete"
-                    )
-                except:
                     pass
-                
-                time.sleep(self.config.pause)
-                
-                # Извлечение информации
-                self.queue.put(("status", f"📝 Объявление {n+1} из {len(indexed_urls)} — читаю данные об авто..."))
-                self.queue.put(("log", "📝 Извлечение информации..."))
-                
-                extractor = CarDataExtractor(driver, url)
-                car_info = extractor.extract()
-                
-                # Папка по названию объявления
-                if car_info.title:
-                    folder = get_folder_name_from_title(car_info.title, self.config.save_folder)
-                    self.queue.put(("log", f"🚗 {car_info.title}"))
-                else:
-                    folder = get_folder_name(url, self.config.save_folder)
-                
-                if car_info.price:
-                    self.queue.put(("log", f"💰 {car_info.price}"))
-                
-                # Сохранение информации
-                try:
-                    short_file, full_file = extractor.save_to_file(car_info, folder)
-                    if short_file:
-                        self.queue.put(("log", f"📄 {Path(short_file).name}"))
-                    if full_file:
-                        self.queue.put(("log", f"📄 {Path(full_file).name}"))
-                except Exception as e:
-                    self.queue.put(("log", f"⚠️ Ошибка сохранения данных: {str(e)[:40]}"))
-                
-                # Сбор и загрузка изображений
-                self.queue.put(("status", f"🔍 Объявление {n+1} из {len(indexed_urls)} — ищу фотографии..."))
-                collector = Collector(driver, url, self.config, lambda t, m: self.queue.put((t, m)))
-                found = collector.collect()
-                
-                if not found:
-                    self.queue.put(("log", "⚠️ Нет изображений"))
-                    self.queue.put(("url_status", idx, "error"))
-                    continue
-                
-                downloader = Downloader(
-                    self.config, 
-                    lambda t, *a: self.queue.put((t, *a)),
-                    demo_mode=(self.license_mode == "demo")
-                )
-                self.current_downloader = downloader  # чтобы "Стоп" останавливал загрузку
-                self.queue.put(("status", f"📥 Объявление {n+1} из {len(indexed_urls)} — скачиваю {len(found)} фото..."))
+            driver, driver_kind = None, None
+
+        try:
+            for n, (idx, url) in enumerate(indexed_urls):
                 if self.stop_event.is_set():
                     break
-                saved = downloader.download(found, folder)
-                self.current_downloader = None
-                self.queue.put(("stats", downloader.stats))
-                
-                if saved:
-                    self.queue.put(("log", f"✅ Сохранено: {saved} фото → {Path(folder).name}"))
-                    self.queue.put(("url_status", idx, "success"))
-                    self.last_folder = folder
-                    self.total_saved_session += saved
-                else:
-                    self.queue.put(("log", "⚠️ Нет подходящих фото"))
-                    self.queue.put(("url_status", idx, "error"))
-                    
-            except Exception as e:
-                self.queue.put(("log", f"❌ {str(e)[:60]}"))
-                self.queue.put(("url_status", idx, "error"))
-                logger.exception(f"Error processing {url}")
-            finally:
-                if driver:
+                site = detect_site(url)
+                self.queue.put(("url_status", idx, "running"))
+                self.queue.put(("status", f"🌐 Объявление {n+1} из {total} — открываю страницу..."))
+                self.queue.put(("log", f"🔗 [{n+1}/{total}] {site_names.get(site, 'Сайт')}: {url[:60]}"))
+                self._blocked_driver = None
+                try:
+                    # Один браузер на все ссылки: не тратим время на запуск для каждого объявления
+                    want = "uc" if site == "openlane" else "std"
+                    if driver is None or driver_kind != want:
+                        quit_driver()
+                        make = create_driver_undetected if want == "uc" else create_driver
+                        driver = make(self._session_headless, proxy)
+                        driver_kind = want
+                        self.queue.put(("log", f"🌐 Браузер: {BROWSER_NAMES.get(getattr(driver, 'pg_browser', ''), 'Chrome')}"))
+
                     try:
-                        driver.quit()
-                    except:
-                        pass
-        
-        self.queue.put(("finished", None))
-    
+                        driver = self._open_listing(driver, url, site, proxy)
+                    except TimeoutException:
+                        self.queue.put(("log", "⏱ Страница не открылась за 60 секунд"))
+                        self.queue.put(("url_status", idx, "error"))
+                        quit_driver()
+                        continue
+
+                    self.queue.put(("status", f"📝 Объявление {n+1} из {total} — читаю данные об авто..."))
+                    extractor = CarDataExtractor(driver, url)
+                    car_info = extractor.extract()
+
+                    if car_info.title:
+                        folder = get_folder_name_from_title(car_info.title, self.config.save_folder)
+                        self.queue.put(("log", f"🚗 {car_info.title}"))
+                    else:
+                        # заголовок берём из уже открытой страницы, без лишнего запроса к сайту
+                        page_title = (driver.title or "").strip() or urlparse(url).netloc
+                        folder = get_folder_name_from_title(page_title, self.config.save_folder)
+                    folder = unique_folder(folder)
+                    if car_info.price:
+                        self.queue.put(("log", f"💰 {car_info.price}"))
+
+                    try:
+                        short_file, full_file = extractor.save_to_file(car_info, folder)
+                        for f in (short_file, full_file):
+                            if f:
+                                self.queue.put(("log", f"📄 {Path(f).name}"))
+                    except Exception as e:
+                        self.queue.put(("log", f"⚠️ Данные об авто не сохранились: {str(e)[:40]}"))
+
+                    self.queue.put(("status", f"🔍 Объявление {n+1} из {total} — ищу фотографии..."))
+                    collector = Collector(driver, url, self.config, lambda t, m: self.queue.put((t, m)))
+                    found = collector.collect()
+                    if not found:
+                        self.queue.put(("log", "⚠️ Фотографии на странице не найдены"))
+                        self.queue.put(("url_status", idx, "error"))
+                        continue
+                    if self.stop_event.is_set():
+                        break
+
+                    try:
+                        cookies = driver.get_cookies()
+                    except Exception:
+                        cookies = []
+                    parsed = urlparse(url)
+                    downloader = Downloader(self.config, lambda t, *a: self.queue.put((t, *a)),
+                                            demo_mode=(self.license_mode == "demo"))
+                    self.current_downloader = downloader  # чтобы «Стоп» останавливал и загрузку
+                    self.queue.put(("status", f"📥 Объявление {n+1} из {total} — скачиваю фото..."))
+                    saved = downloader.download(
+                        found, folder,
+                        referer=f"{parsed.scheme}://{parsed.netloc}/",
+                        user_agent=getattr(driver, "pg_user_agent", ""),
+                        cookies=cookies, fallbacks=collector.fallbacks)
+                    self.current_downloader = None
+                    self.queue.put(("stats", downloader.stats))
+
+                    if saved:
+                        snap = downloader.stats.snapshot()
+                        dropped = snap["duplicates"] + snap["filtered_size"] + snap["filtered_ai"]
+                        self.queue.put(("log", f"✅ Сохранено {saved} фото, отсеяно {dropped} → {Path(folder).name}"))
+                        self.queue.put(("url_status", idx, "success"))
+                        self.last_folder = folder
+                        self.total_saved_session += saved
+                    else:
+                        self.queue.put(("log", "⚠️ Подходящих фото нет"))
+                        self.queue.put(("url_status", idx, "error"))
+
+                except BrowserNotFound:
+                    self.queue.put(("url_status", idx, "error"))
+                    self.queue.put(("no_browser", None))
+                    break
+                except Exception as e:
+                    self.queue.put(("log", f"❌ {str(e).splitlines()[0][:90] if str(e) else type(e).__name__}"))
+                    self.queue.put(("url_status", idx, "error"))
+                    logger.exception(f"Error processing {url}")
+                    if self._blocked_driver is not None:
+                        driver = self._blocked_driver
+                    quit_driver()  # после сбоя следующую ссылку открываем в свежем браузере
+        finally:
+            self.current_downloader = None
+            quit_driver()
+            self.queue.put(("finished", None))
+
     def _on_finished(self):
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")

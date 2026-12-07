@@ -1,0 +1,180 @@
+"""Live check against real listing sites (runs on the CI Windows machine, not shipped).
+
+For every site: open the search page, take the first listings, run the same steps the program
+runs (open listing -> read car data -> collect photo URLs -> download and filter), then write
+out/summary.json, a contact sheet of the saved photos and a screenshot of the page.
+"""
+import json
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import photo_grabber as pg  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
+
+OUT = ROOT / "out_live"
+OUT.mkdir(exist_ok=True)
+
+SITES = {
+    "autoscout24": ("https://www.autoscout24.de/lst?sort=age&desc=1&atype=C", r"autoscout24\.de/angebote/"),
+    "otomoto": ("https://www.otomoto.pl/osobowe", r"otomoto\.pl/osobowe/oferta/"),
+    "autoplius": ("https://autoplius.lt/skelbimai/naudoti-automobiliai", r"autoplius\.lt/skelbimai/[^?]+-\d+\.html"),
+    "mobile_de": ("https://suchen.mobile.de/fahrzeuge/search.html?isSearchRequest=true&s=Car&vc=Car&sb=doc&od=down",
+                  r"mobile\.de/fahrzeuge/details\.html"),
+}
+PER_SITE = 2
+
+
+def expected_photo_count(driver, site):
+    """How many photos the listing itself says it has (from the page's own data), if we can tell."""
+    try:
+        if site in ("autoscout24", "otomoto"):
+            raw = driver.execute_script(
+                "var e=document.getElementById('__NEXT_DATA__'); return e ? e.textContent : ''")
+            if not raw:
+                return None
+            data = json.loads(raw)
+            best = 0
+
+            def walk(node):
+                nonlocal best
+                if isinstance(node, dict):
+                    for key, val in node.items():
+                        if key in ("images", "photos") and isinstance(val, list) and val:
+                            best = max(best, len(val))
+                        walk(val)
+                elif isinstance(node, list):
+                    for val in node:
+                        walk(val)
+            walk(data)
+            return best or None
+        if site == "autoplius":
+            return driver.execute_script(
+                "return (typeof mediaGalleryItems !== 'undefined' && mediaGalleryItems.length) || null")
+    except Exception:
+        return None
+    return None
+
+
+def contact_sheet(folder: Path, dest: Path):
+    files = sorted(folder.glob("photo_*.jpg"))
+    if not files:
+        return
+    cols, tw, th = 6, 240, 180
+    rows = (len(files) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * tw, rows * (th + 18)), (20, 22, 28))
+    draw = ImageDraw.Draw(sheet)
+    for i, f in enumerate(files):
+        im = Image.open(f).convert("RGB")
+        im.thumbnail((tw - 4, th - 4))
+        x, y = (i % cols) * tw, (i // cols) * (th + 18)
+        sheet.paste(im, (x + 2, y + 2))
+        draw.text((x + 4, y + th), f.name.replace("photo_", "")[:36], fill=(230, 200, 90))
+    sheet.save(dest, quality=80)
+
+
+def find_listings(driver, pattern):
+    hrefs = driver.execute_script("return Array.from(document.querySelectorAll('a[href]')).map(a => a.href)") or []
+    seen, result = set(), []
+    for h in hrefs:
+        if re.search(pattern, h) and h.split("?")[0] not in seen:
+            seen.add(h.split("?")[0])
+            result.append(h)
+    return result
+
+
+def run_listing(driver, site, url, tag, cfg):
+    rec = {"url": url}
+    lines = []
+    t0 = time.time()
+    driver.get(url)
+    try:
+        pg.WebDriverWait(driver, 20).until(lambda d: d.execute_script("return document.readyState") == "complete")
+    except Exception:
+        pass
+    time.sleep(cfg.pause)
+    rec["blocked"] = pg.page_blocked(driver)
+    rec["page_title"] = driver.title
+    if rec["blocked"]:
+        driver.save_screenshot(str(OUT / f"{tag}_blocked.png"))
+        return rec
+    info = pg.CarDataExtractor(driver, url).extract()
+    rec["title"], rec["price"] = info.title, info.price
+    rec["data_fields"] = {k: len(getattr(info, k) or {}) for k in
+                          ("overview", "basic_data", "history", "technical", "equipment", "color")}
+    rec["expected_photos"] = expected_photo_count(driver, site)
+    collector = pg.Collector(driver, url, cfg, lambda t, m: lines.append(m))
+    found = collector.collect()
+    rec["urls_found"] = len(found)
+    rec["url_samples"] = found[:3]
+    driver.save_screenshot(str(OUT / f"{tag}_page.png"))
+    folder = OUT / tag
+    pipe = pg.Pipeline(cfg, lambda t, *a: lines.append(a[0]) if t == "log" else None)
+    parsed = pg.urlparse(url)
+    saved = pipe.run(found, str(folder), referer=f"{parsed.scheme}://{parsed.netloc}/",
+                     user_agent=driver.pg_user_agent, cookies=driver.get_cookies(), fallbacks=collector.fallbacks)
+    snap = pipe.stats.snapshot()
+    rec.update(saved=saved, duplicates=snap["duplicates"], too_small=snap["filtered_size"],
+               ai_rejected=snap["filtered_ai"], errors=snap["errors"],
+               exterior=snap["exterior_count"], interior=snap["interior_count"],
+               seconds=round(time.time() - t0, 1))
+    rec["sizes"] = sorted({f.stem.split("_")[-1] for f in folder.glob("photo_*.jpg")})
+    contact_sheet(folder, OUT / f"{tag}_sheet.jpg")
+    (OUT / f"{tag}_log.txt").write_text("\n".join(str(x) for x in lines), encoding="utf-8")
+    return rec
+
+
+def main():
+    only = sys.argv[1:]
+    cfg = pg.AppConfig()
+    cfg.use_ai_filter = True
+    print("browsers:", pg.find_browsers())
+    if not pg.clip_model.load():
+        print("AI model failed:", pg.clip_model.load_error)
+    summary = {}
+    for site, (search_url, pattern) in SITES.items():
+        if only and site not in only:
+            continue
+        print(f"\n=== {site} ===", flush=True)
+        entry = summary[site] = {"listings": []}
+        driver = None
+        try:
+            driver = pg.create_driver(True, None)
+            entry["browser"], entry["user_agent"] = driver.pg_browser, driver.pg_user_agent
+            driver.set_page_load_timeout(60)
+            driver.get(search_url)
+            time.sleep(4)
+            pg.close_cookies(driver)
+            time.sleep(1)
+            entry["search_blocked"] = pg.page_blocked(driver)
+            entry["search_title"] = driver.title
+            links = find_listings(driver, pattern)
+            entry["links_found"] = len(links)
+            if not links:
+                driver.save_screenshot(str(OUT / f"{site}_search.png"))
+            for i, link in enumerate(links[:PER_SITE], 1):
+                try:
+                    rec = run_listing(driver, site, link, f"{site}_{i}", cfg)
+                except Exception as e:
+                    rec = {"url": link, "exception": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-800:]}
+                entry["listings"].append(rec)
+                print(json.dumps({k: v for k, v in rec.items() if k not in ("trace", "url_samples")}, ensure_ascii=False), flush=True)
+        except Exception as e:
+            entry["exception"] = f"{type(e).__name__}: {e}"
+            print("FAILED:", entry["exception"], flush=True)
+        finally:
+            if driver:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+    (OUT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("\nsummary written")
+
+
+if __name__ == "__main__":
+    main()

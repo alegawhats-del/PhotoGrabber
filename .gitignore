@@ -7,3 +7,4 @@ venv/
 .venv*/
 _edition.py
 *.part
+out_live/
