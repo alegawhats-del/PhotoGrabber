@@ -25,7 +25,11 @@ SITES = {
     "autoplius": ("https://autoplius.lt/skelbimai/naudoti-automobiliai", r"autoplius\.lt/skelbimai/[^?]+-\d+\.html"),
     "mobile_de": ("https://suchen.mobile.de/fahrzeuge/search.html?isSearchRequest=true&s=Car&vc=Car&sb=doc&od=down",
                   r"mobile\.de/fahrzeuge/details\.html"),
+    "openlane": ("https://www.openlane.eu/en/findcar", r"openlane\.eu/[a-z]{2}/car/info"),
 }
+# sites that answered the plain browser with a block page on the CI machine: try the
+# undetected driver in a visible window and give the check time to pass
+UNDETECTED = {"autoplius", "mobile_de", "openlane"}
 PER_SITE = 2
 
 
@@ -101,8 +105,9 @@ def find_listings(driver, pattern):
     hrefs = driver.execute_script("return Array.from(document.querySelectorAll('a[href]')).map(a => a.href)") or []
     seen, result = set(), []
     for h in hrefs:
-        if re.search(pattern, h) and h.split("?")[0] not in seen:
-            seen.add(h.split("?")[0])
+        key = h if ("auctionId" in h or "details.html" in h) else h.split("?")[0]
+        if re.search(pattern, h) and key not in seen:
+            seen.add(key)
             result.append(h)
     return result
 
@@ -154,7 +159,7 @@ def main():
     only = sys.argv[1:]
     cfg = pg.AppConfig()
     cfg.use_ai_filter = True
-    print("browsers:", pg.find_browsers())
+    print("browsers:", pg.find_browsers(), "| undetected available:", pg.UC_AVAILABLE)
     if not pg.clip_model.load():
         print("AI model failed:", pg.clip_model.load_error)
     summary = {}
@@ -165,12 +170,21 @@ def main():
         entry = summary[site] = {"listings": []}
         driver = None
         try:
-            driver = pg.create_driver(True, None)
+            use_uc = site in UNDETECTED
+            entry["driver"] = "undetected, visible" if use_uc else "standard, hidden"
+            driver = pg.create_driver_undetected(False, None) if use_uc else pg.create_driver(True, None)
             entry["browser"], entry["user_agent"] = driver.pg_browser, driver.pg_user_agent
             driver.set_page_load_timeout(60)
             driver.get(search_url)
             time.sleep(4)
-            entry["search_blocked_hidden"] = pg.page_blocked(driver)
+            if use_uc:
+                for _ in range(20):
+                    if not pg.page_blocked(driver):
+                        break
+                    time.sleep(2)
+                entry["search_blocked"] = pg.page_blocked(driver)
+                driver.save_screenshot(str(OUT / f"{site}_search.png"))
+            entry["search_blocked_hidden"] = False if use_uc else pg.page_blocked(driver)
             if entry["search_blocked_hidden"]:
                 # same fallback as the program: reopen in a visible window, give the check time to pass
                 driver.quit()
