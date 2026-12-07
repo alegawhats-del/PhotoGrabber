@@ -191,7 +191,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.1.0"
+VERSION = "4.1.1"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -558,8 +558,19 @@ class CLIPModelONNX:
             "a photograph without any car",
             "random photograph of nature",
             "picture of people without cars",
-        ]
+        ],
+        # рекламные слайды дилера в галерее: текст, таблицы рассрочки, QR-коды
+        "promo": [
+            "a document page with a lot of text",
+            "a table with prices and numbers",
+            "a poster with QR codes",
+            "a page of text on a white background",
+            "an infographic with text",
+            "a brochure page with several small pictures and text",
+        ],
     }
+    # Эмбеддинги этих фраз посчитаны заранее и лежат в models/text_embeddings.npz.
+    # Если меняете фразы — файл нужно пересчитать текстовой моделью CLIP (в сборку она не входит).
     
     def __init__(self):
         self.models_dir = MODELS_DIR
@@ -711,6 +722,9 @@ class CLIPModelONNX:
     def is_car_photo(self, image: Image.Image, target: str = "any", 
                      threshold: float = 0.5) -> Tuple[bool, str, float]:
         cat, probs = self.classify(image)
+        if cat not in ("exterior", "interior"):
+            # в имя файла идёт только «exterior» или «interior»
+            cat = "exterior" if probs.get("exterior", 0) >= probs.get("interior", 0) else "interior"
         if target == "any":
             conf = probs.get("exterior", 0) + probs.get("interior", 0)
             return conf > threshold, cat, conf
@@ -1090,10 +1104,11 @@ def normalize_url(url: str, base: str = "") -> str:
         # Otomoto / OLX CDN: ...files/xxxx;s=320x240 -> убираем ;s=WxH,
         # получаем оригинал И схлопываем все размерные варианты одного фото в один URL
         if "apollo.olxcdn.com" in domain or "olxcdn" in domain:
-            # Адрес без размера отдаёт уменьшенную картинку 1000 px. С размером «2560x0» CDN отдаёт
-            # оригинал (больше оригинала не растягивает). Все варианты одного фото дают один адрес.
+            # Адрес без размера отдаёт уменьшенную картинку 1000 px. С размером «5120x0» (его же
+            # использует сам сайт в полноэкранной галерее) CDN отдаёт оригинал и больше оригинала
+            # не растягивает. Все варианты одного фото дают один адрес.
             if parsed.path.endswith("/image"):
-                return urlunparse((scheme, parsed.netloc, parsed.path, "s=2560x0", "", ""))
+                return urlunparse((scheme, parsed.netloc, parsed.path, "s=5120x0;q=90", "", ""))
             return urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
         
         # Для других сайтов
@@ -3453,6 +3468,12 @@ class Pipeline:
                             self.log(f"💾 {result[7:]}")
                         elif result.startswith("upgraded: "):
                             self.log(f"🔁 заменено на версию крупнее: {result[10:]}")
+                        elif result.startswith("ai: "):
+                            self.log(f"🚫 фото {i}: не автомобиль (уверенность ИИ {result[4:]})")
+                        elif result.startswith("duplicate"):
+                            self.log(f"♻️ фото {i}: повтор, пропущено")
+                        elif result.startswith("size: "):
+                            self.log(f"↘️ фото {i}: слишком маленькое, пропущено")
                         elif result == "demo_limit":
                             self.cb("progress", total, total)
                             break
