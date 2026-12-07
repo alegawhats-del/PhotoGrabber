@@ -19,6 +19,9 @@ import logging
 import traceback
 import hashlib
 import subprocess
+import shutil
+import zipfile
+import platform
 import ctypes
 import gc
 from io import BytesIO
@@ -191,7 +194,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.1.1"
+VERSION = "4.1.2"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -1333,6 +1336,7 @@ BLOCK_MARKERS = (
     "verify you are human", "are you a human", "are you a robot", "pardon our interruption",
     "checking your browser", "unusual traffic", "request blocked", "captcha", "bot protection",
     "подтвердите, что вы не робот", "sprawdzamy", "nie jesteś robotem",
+    "why have i been blocked", "you have been blocked",
 )
 
 
@@ -1347,7 +1351,73 @@ def page_blocked(driver) -> bool:
         return False
     if any(m in title for m in BLOCK_MARKERS):
         return True
+    if not title.strip() and len(body.strip()) < 40:
+        return True  # пустая страница без заголовка — так выглядит проверка Akamai (mobile.de)
     return len(body) < 700 and any(m in body for m in BLOCK_MARKERS)
+
+
+DIAG_DIR = APP_DATA_DIR / "diag"
+DIAG_KEEP = 12
+
+
+def save_diagnostics(driver, site: str, info: dict) -> None:
+    """Сохраняет, что программа увидела на странице: HTML, снимок экрана и найденные адреса фото.
+    По этим файлам разработчик воспроизводит проблему с конкретным сайтом. Хранятся последние
+    12 объявлений в папке настроек программы; наружу уходят только через кнопку «Отчёт»."""
+    try:
+        DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        old = sorted(d for d in DIAG_DIR.iterdir() if d.is_dir())
+        for d in old[:max(0, len(old) - DIAG_KEEP + 1)]:
+            shutil.rmtree(d, ignore_errors=True)
+        folder = DIAG_DIR / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{site}"
+        folder.mkdir(parents=True, exist_ok=True)
+        info = dict(info, version=VERSION, edition=EDITION, site=site,
+                    browser=getattr(driver, "pg_browser", ""), headless=getattr(driver, "pg_headless", None),
+                    user_agent=getattr(driver, "pg_user_agent", ""))
+        try:
+            info["page_title"] = driver.title
+            info["final_url"] = driver.current_url
+        except Exception:
+            pass
+        (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            (folder / "page.html").write_text(driver.page_source[:6_000_000], encoding="utf-8", errors="replace")
+        except Exception as e:
+            logger.warning(f"diag: html: {e}")
+        try:
+            driver.save_screenshot(str(folder / "page.png"))
+        except Exception as e:
+            logger.warning(f"diag: screenshot: {e}")
+    except Exception as e:
+        logger.warning(f"diag: {e}")
+
+
+def build_report(journal_text: str, config: "AppConfig") -> Path:
+    """Собирает отчёт для разработчика в один zip на рабочем столе."""
+    desktop = Path.home() / "Desktop"
+    target_dir = desktop if desktop.exists() else Path(config.save_folder)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / f"PhotoGrabber_report_{datetime.now():%Y-%m-%d_%H-%M}.zip"
+    settings = config._to_dict()
+    settings["proxy"] = "задан" if settings.get("proxy") else "нет"  # сам адрес прокси в отчёт не идёт
+    system = {
+        "version": VERSION, "edition": EDITION, "installed": INSTALLED,
+        "windows": platform.platform(), "browsers": find_browsers(),
+        "ai_loaded": clip_model.is_loaded, "settings": settings,
+    }
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("system.json", json.dumps(system, ensure_ascii=False, indent=2))
+        z.writestr("journal.txt", journal_text)
+        if LOG_FILE.exists():
+            try:
+                z.write(LOG_FILE, "debug.log")
+            except Exception:
+                pass
+        if DIAG_DIR.exists():
+            for f in sorted(DIAG_DIR.rglob("*")):
+                if f.is_file():
+                    z.write(f, f"pages/{f.relative_to(DIAG_DIR)}")
+    return dest
 
 
 def unique_folder(path: str) -> str:
@@ -5323,7 +5393,7 @@ class App(ctk.CTk):
         bc.pack(side="left")
         add_tip(bc, "Убрать все ссылки")
         
-        self.url_list = URLList(url_card, height=140)
+        self.url_list = URLList(url_card, height=64 if self._compact else 140)
         self.url_list.pack(fill="x", padx=16, pady=(0, 14))
         
         self.stats_widget = StatsWidget(main)
@@ -5332,9 +5402,17 @@ class App(ctk.CTk):
         log_card = Card(main, title="📋 Журнал операций")
         log_card.grid(row=3, column=0, sticky="nsew")
         
-        self.status_label = ctk.CTkLabel(log_card, text="🟢 Готов к работе",
+        status_row = ctk.CTkFrame(log_card, fg_color="transparent")
+        status_row.pack(fill="x", padx=16, pady=(0, 6))
+        rb = ctk.CTkButton(status_row, text="Отчёт для разработчика", width=170, height=26, corner_radius=8,
+                           font=F(11), fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                           hover_color=CARD, text_color=PALETTE["text_dim"], command=self._make_report)
+        rb.pack(side="right")
+        add_tip(rb, "Если сайт не открылся или фото скачались не так: кнопка сохранит на рабочий стол файл "
+                    "с журналом и снимками последних страниц. Его нужно отправить разработчику")
+        self.status_label = ctk.CTkLabel(status_row, text="🟢 Готов к работе",
                                          font=F(12, "bold"), text_color=PALETTE["text"], anchor="w")
-        self.status_label.pack(fill="x", padx=16, pady=(0, 6))
+        self.status_label.pack(side="left", fill="x", expand=True)
         
         self.progress = ctk.CTkProgressBar(log_card, height=8, corner_radius=4,
                                            progress_color=PALETTE["gold"], fg_color=CARD)
@@ -5409,6 +5487,22 @@ class App(ctk.CTk):
         self.config.folder_confirmed = True
         self._save()
         self.log(f"📁 Объявления сохраняются в: {path}")
+    
+    def _make_report(self):
+        try:
+            path = build_report(self.log_box.get("1.0", "end"), self.config)
+        except Exception as e:
+            messagebox.showwarning("Отчёт", f"Не получилось собрать отчёт: {e}", parent=self)
+            return
+        self.log(f"🧾 Отчёт сохранён: {path}")
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            else:
+                open_folder(str(path.parent))
+        except Exception:
+            pass
+        messagebox.showinfo("Отчёт", f"Файл отчёта лежит здесь:\n{path}\n\nОтправьте его разработчику.", parent=self)
     
     def _show_no_browser(self):
         self.set_status("⚠️ Не найден браузер — установите Google Chrome")
@@ -5900,6 +5994,9 @@ class App(ctk.CTk):
                     self.queue.put(("status", f"🔍 Объявление {n+1} из {total} — ищу фотографии..."))
                     collector = Collector(driver, url, self.config, lambda t, m: self.queue.put((t, m)))
                     found = collector.collect()
+                    diag = {"url": url, "title": car_info.title, "price": car_info.price,
+                            "urls_found": len(found), "urls": found[:120], "fallbacks": len(collector.fallbacks)}
+                    save_diagnostics(driver, site, diag)
                     if not found:
                         self.queue.put(("log", "⚠️ Фотографии на странице не найдены"))
                         self.queue.put(("url_status", idx, "error"))
@@ -5945,6 +6042,8 @@ class App(ctk.CTk):
                     logger.exception(f"Error processing {url}")
                     if self._blocked_driver is not None:
                         driver = self._blocked_driver
+                    if driver is not None:
+                        save_diagnostics(driver, site, {"url": url, "error": str(e)[:300]})
                     quit_driver()  # после сбоя следующую ссылку открываем в свежем браузере
         finally:
             self.current_downloader = None
