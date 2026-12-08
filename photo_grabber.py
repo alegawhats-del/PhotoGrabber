@@ -27,7 +27,9 @@ import ctypes
 import gc
 from io import BytesIO
 from datetime import datetime
-from urllib.parse import urlparse, urljoin, urlunparse
+from urllib.parse import urlparse, urljoin, urlunparse, unquote
+import socket
+import base64
 from pathlib import Path
 from queue import Queue, Empty
 from collections import OrderedDict
@@ -857,7 +859,10 @@ class AppConfig:
     ai_threshold: float = 0.7
     scrolls: int = DEFAULT_SCROLLS
     pause: float = DEFAULT_PAUSE
-    proxy: str = ""
+    proxy: str = ""               # список прокси, по одному в строке
+    proxy_enabled: bool = False
+    proxy_rotate: bool = False    # по очереди на каждое объявление
+    keep_rejected: bool = False   # отсеянные ИИ фото складывать в подпапку
     theme: str = "system"
     sound_notification: bool = True
     auto_open_folder: bool = True
@@ -868,6 +873,12 @@ class AppConfig:
     prefetch_count: int = 15
     download_workers: int = 8
     process_workers: int = 2
+    
+    def active_proxies(self) -> list:
+        """Прокси, через которые сейчас нужно работать (пусто — напрямую)"""
+        if not self.proxy_enabled:
+            return []
+        return parse_proxy_list(self.proxy)[0]
     
     def save(self):
         try:
@@ -887,6 +898,9 @@ class AppConfig:
             "scrolls": self.scrolls,
             "pause": self.pause,
             "proxy": self.proxy,
+            "proxy_enabled": self.proxy_enabled,
+            "proxy_rotate": self.proxy_rotate,
+            "keep_rejected": self.keep_rejected,
             "theme": self.theme,
             "sound_notification": self.sound_notification,
             "auto_open_folder": self.auto_open_folder,
@@ -910,12 +924,267 @@ class AppConfig:
                     "ai_filter_type", "ai_threshold", "scrolls", "pause", "proxy",
                     "theme", "sound_notification", "auto_open_folder", "folder_confirmed",
                     "auto_update", "skipped_version", "cache_size_mb", "prefetch_count",
-                    "download_workers", "process_workers"
+                    "download_workers", "process_workers",
+                    "proxy_enabled", "proxy_rotate", "keep_rejected"
                 }
+                if "proxy_enabled" not in data and str(data.get("proxy") or "").strip():
+                    data["proxy_enabled"] = True   # настройки прежней версии: прокси был вписан — значит включён
                 return cls(**{k: v for k, v in data.items() if k in valid})
         except:
             pass
         return cls()
+
+
+# ═══════════════════════════════════════════════════════════════
+# ПРОКСИ
+# ═══════════════════════════════════════════════════════════════
+
+@dataclass
+class ProxySpec:
+    scheme: str
+    host: str
+    port: int
+    user: str = ""
+    password: str = ""
+
+    @property
+    def label(self) -> str:
+        """Адрес без пароля — для журнала и окна настроек"""
+        return f"{self.scheme}://{self.host}:{self.port}"
+
+    @property
+    def needs_bridge(self) -> bool:
+        # браузер не умеет логин/пароль у прокси, а requests — SOCKS без доп. библиотек
+        return bool(self.user) or self.scheme.startswith("socks")
+
+
+def parse_proxy(line: str) -> Optional[ProxySpec]:
+    """Понимает привычные записи: ip:port, ip:port:логин:пароль, логин:пароль@ip:port,
+    логин:пароль:ip:port и то же самое с http://, https://, socks5:// в начале."""
+    s = (line or "").strip()
+    if not s or s.startswith("#"):
+        return None
+    scheme = "http"
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9]*)://(.*)$", s)
+    if m:
+        scheme, s = m.group(1).lower(), m.group(2)
+    s = s.strip().rstrip("/")
+    scheme = {"https": "http", "socks": "socks5", "socks5h": "socks5", "socks4a": "socks4"}.get(scheme, scheme)
+    if scheme not in ("http", "socks5", "socks4"):
+        return None
+    user = password = ""
+    if "@" in s:
+        cred, s = s.rsplit("@", 1)
+        user, _, password = cred.partition(":")
+    parts = s.split(":")
+    try:
+        if len(parts) == 2:
+            host, port = parts[0], int(parts[1])
+        elif len(parts) == 4 and parts[1].isdigit():
+            host, port, user, password = parts[0], int(parts[1]), parts[2], parts[3]
+        elif len(parts) == 4 and parts[3].isdigit():
+            user, password, host, port = parts[0], parts[1], parts[2], int(parts[3])
+        else:
+            return None
+    except ValueError:
+        return None
+    if not host or not (0 < port < 65536) or not re.match(r"^[A-Za-z0-9.\-_]+$", host):
+        return None
+    return ProxySpec(scheme, host, port, unquote(user), unquote(password))
+
+
+def parse_proxy_list(text: str) -> Tuple[List[ProxySpec], List[str]]:
+    """(распознанные прокси, строки с ошибкой)"""
+    good, bad = [], []
+    for line in re.split(r"[\r\n;]+", text or ""):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        spec = parse_proxy(line)
+        if spec is None:
+            bad.append(line)
+        elif not any((p.scheme, p.host, p.port, p.user) == (spec.scheme, spec.host, spec.port, spec.user) for p in good):
+            good.append(spec)
+    return good, bad
+
+
+class ProxyBridge:
+    """Маленький локальный прокси на 127.0.0.1. Браузер ходит в него без пароля, а он сам
+    подставляет логин/пароль и пересылает дальше — на HTTP- или SOCKS-прокси."""
+    _bridges: Dict[Tuple, "ProxyBridge"] = {}
+    _lock = Lock()
+
+    @classmethod
+    def address_for(cls, spec: ProxySpec) -> str:
+        """Адрес, который можно отдать браузеру и requests"""
+        if not spec.needs_bridge:
+            return spec.label
+        key = (spec.scheme, spec.host, spec.port, spec.user, spec.password)
+        with cls._lock:
+            bridge = cls._bridges.get(key)
+            if bridge is None:
+                bridge = cls._bridges[key] = ProxyBridge(spec)
+        return f"http://127.0.0.1:{bridge.port}"
+
+    def __init__(self, spec: ProxySpec):
+        self.spec = spec
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(64)
+        self.port = self.sock.getsockname()[1]
+        Thread(target=self._serve, daemon=True, name="ProxyBridge").start()
+
+    def _serve(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def _read_head(sock) -> bytes:
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    @staticmethod
+    def _recv_exact(sock, n: int) -> bytes:
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise OSError("прокси закрыл соединение")
+            data += chunk
+        return data
+
+    def _socks_connect(self, host: str, port: int):
+        s = socket.create_connection((self.spec.host, self.spec.port), timeout=20)
+        if self.spec.scheme == "socks4":
+            ip = socket.inet_aton(socket.gethostbyname(host))
+            s.sendall(b"\x04\x01" + port.to_bytes(2, "big") + ip + self.spec.user.encode() + b"\x00")
+            if self._recv_exact(s, 8)[1] != 0x5A:
+                raise OSError("SOCKS4: отказ")
+            return s
+        s.sendall(b"\x05\x02\x00\x02" if self.spec.user else b"\x05\x01\x00")
+        ver, method = self._recv_exact(s, 2)
+        if method == 0x02:
+            u, p = self.spec.user.encode(), self.spec.password.encode()
+            s.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+            if self._recv_exact(s, 2)[1] != 0:
+                raise PermissionError("SOCKS5: неверный логин или пароль")
+        elif method != 0x00:
+            raise OSError("SOCKS5: способ входа не поддерживается")
+        h = host.encode("idna")
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + port.to_bytes(2, "big"))
+        rep = self._recv_exact(s, 4)
+        if rep[1] != 0:
+            raise OSError(f"SOCKS5: прокси не смог соединиться (код {rep[1]})")
+        self._recv_exact(s, {1: 4, 4: 16}.get(rep[3]) or self._recv_exact(s, 1)[0])
+        self._recv_exact(s, 2)
+        return s
+
+    def _handle(self, client):
+        upstream = None
+        try:
+            client.settimeout(30)
+            head = self._read_head(client)
+            if not head:
+                return
+            first, _, rest = head.partition(b"\r\n")
+            parts = first.split()
+            if len(parts) < 3:
+                return
+            method, target = parts[0].upper(), parts[1].decode("latin-1")
+            auth = b""
+            if self.spec.user:
+                token = base64.b64encode(f"{self.spec.user}:{self.spec.password}".encode()).decode()
+                auth = f"Proxy-Authorization: Basic {token}\r\n".encode()
+
+            if self.spec.scheme == "http":
+                upstream = socket.create_connection((self.spec.host, self.spec.port), timeout=20)
+                if method == b"CONNECT":
+                    upstream.sendall(first + b"\r\n" + auth + rest)
+                else:
+                    upstream.sendall(first + b"\r\n" + auth + b"Connection: close\r\n" + rest)
+            else:
+                if method == b"CONNECT":
+                    host, _, port = target.rpartition(":")
+                    upstream = self._socks_connect(host.strip("[]"), int(port or 443))
+                    client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    extra = head.partition(b"\r\n\r\n")[2]
+                    if extra:
+                        upstream.sendall(extra)
+                else:
+                    u = urlparse(target)
+                    upstream = self._socks_connect(u.hostname or "", u.port or 80)
+                    path = (u.path or "/") + (("?" + u.query) if u.query else "")
+                    upstream.sendall(parts[0] + b" " + path.encode("latin-1") + b" " + parts[2] + b"\r\n"
+                                     + b"Connection: close\r\n" + rest)
+            self._pipe(client, upstream)
+        except PermissionError:
+            self._reply(client, 407, "Proxy Authentication Required")
+        except Exception:
+            self._reply(client, 502, "Bad Gateway")
+        finally:
+            for s in (client, upstream):
+                try:
+                    if s:
+                        s.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _reply(client, code: int, text: str):
+        try:
+            client.sendall(f"HTTP/1.1 {code} {text}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        except Exception:
+            pass
+
+    @staticmethod
+    def _pipe(a, b):
+        import select
+        a.settimeout(None)
+        b.settimeout(None)
+        socks = [a, b]
+        while True:
+            ready, _, bad = select.select(socks, [], socks, 120)
+            if bad or not ready:
+                return
+            for s in ready:
+                data = s.recv(65536)
+                if not data:
+                    return
+                (b if s is a else a).sendall(data)
+
+
+def check_proxy(spec: ProxySpec, timeout: float = 12.0) -> Tuple[bool, str]:
+    """Пробует выйти в интернет через прокси. (работает?, что показать человеку)"""
+    address = ProxyBridge.address_for(spec)
+    started = time.time()
+    last = "не отвечает"
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            r = requests.get(url, proxies={"http": address, "https": address}, timeout=timeout,
+                             headers={"User-Agent": USER_AGENT})
+            ip = r.text.strip()
+            if r.status_code == 200 and re.match(r"^[0-9a-fA-F:.]{7,45}$", ip):
+                return True, f"работает · IP {ip} · {time.time() - started:.1f} с"
+            last = f"ответ {r.status_code}"
+        except requests.exceptions.ProxyError as e:
+            text = str(e)
+            last = "неверный логин или пароль" if "407" in text else "прокси не соединяется"
+            if "407" in text:
+                break
+        except requests.exceptions.Timeout:
+            last = f"не отвечает за {int(timeout)} с"
+        except Exception as e:
+            last = "прокси не соединяется"
+    return False, last
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -3524,6 +3793,11 @@ class CarDataExtractor:
 # PIPELINE
 # ═══════════════════════════════════════════════════════════════
 
+REJECTED_DIR = "_отсеяно"
+SITE_NAMES = {"autoscout24": "AutoScout24", "otomoto": "Otomoto", "mobile_de": "Mobile.de",
+              "autoplius": "Autoplius", "openlane": "Openlane"}
+
+
 class Pipeline:
     """Скачивает фото объявления и сохраняет только уникальные.
 
@@ -3620,6 +3894,17 @@ class Pipeline:
             is_car, category, conf = clip_model.is_car_photo(img, self.config.ai_filter_type, self.config.ai_threshold)
             if not is_car:
                 self.stats.inc_filtered_ai()
+                if getattr(self.config, "keep_rejected", False):
+                    try:
+                        rej = Path(folder) / REJECTED_DIR
+                        rej.mkdir(parents=True, exist_ok=True)
+                        target = rej / f"otseyano_{self.stats.filtered_ai:03d}_{int(conf * 100)}.jpg"
+                        if fmt == "JPEG":
+                            target.write_bytes(content)
+                        else:
+                            img.convert("RGB").save(str(target), "JPEG", quality=92)
+                    except Exception as e:
+                        logger.debug(f"rejected copy: {e}")
                 return f"ai: {conf:.0%}"
             if category == "exterior":
                 self.stats.inc_exterior()
@@ -4398,6 +4683,7 @@ GLYPH = {
     "add": 0xE710, "import": 0xE8E5, "delete": 0xE74D, "edit": 0xE70F, "folder": 0xE838,
     "refresh": 0xE72C, "play": 0xE768, "stop": 0xE71A, "info": 0xE946, "report": 0xE9D9,
     "close": 0xE711, "download": 0xE896, "update": 0xE74A, "help": 0xE897,
+    "settings": 0xE713, "sun": 0xE706, "moon": 0xE708, "globe": 0xE774, "check": 0xE73E,
 }
 
 
@@ -5031,7 +5317,8 @@ def line_button(master, text, command, icon_name=None, width=110, height=32, **k
 
 
 class Card(ctk.CTkFrame):
-    def __init__(self, master, title="", **kw):
+    """Карточка рабочей области. step — номер шага («01»), чтобы порядок действий читался с первого взгляда."""
+    def __init__(self, master, title="", step="", **kw):
         kw.setdefault("fg_color", PALETTE["card"])
         kw.setdefault("border_width", 1)
         kw.setdefault("border_color", PALETTE["border"])
@@ -5039,18 +5326,29 @@ class Card(ctk.CTkFrame):
         self.head = None
         if title:
             self.head = ctk.CTkFrame(self, fg_color="transparent")
-            self.head.pack(fill="x", padx=18, pady=(14, 10))
-            ctk.CTkLabel(self.head, text=title.upper(), font=F(11, "bold"),
-                         text_color=PALETTE["text_dim"], anchor="w").pack(side="left")
+            self.head.pack(fill="x", padx=18, pady=(13, 9))
+            step_label(self.head, step, title).pack(side="left")
+
+
+def step_label(master, step: str, title: str):
+    """«01  КУДА СОХРАНЯТЬ»: золотой номер шага и подпись"""
+    box = ctk.CTkFrame(master, fg_color="transparent")
+    if step:
+        ctk.CTkLabel(box, text=step, font=ctk.CTkFont(family="Segoe UI Semibold", size=13),
+                     text_color=PALETTE["accent_text"], height=18).pack(side="left", padx=(0, 9))
+        tk.Frame(box, bg=PALETTE["border"], width=1, height=14, bd=0,
+                 highlightthickness=0).pack(side="left", padx=(0, 10))
+    ctk.CTkLabel(box, text=title.upper(), font=F(11, "bold"), height=18,
+                 text_color=PALETTE["text_dim"], anchor="w").pack(side="left")
+    return box
 
 
 class StatsWidget(ctk.CTkFrame):
     """Одна полоса с шестью показателями. Акцент только на главном числе — «Сохранено»."""
-    def __init__(self, master, **kw):
-        kw.setdefault("fg_color", PALETTE["card"])
-        kw.setdefault("border_width", 1)
-        kw.setdefault("border_color", PALETTE["border"])
-        super().__init__(master, corner_radius=14, **kw)
+    def __init__(self, master, compact: bool = False, **kw):
+        kw.setdefault("fg_color", PALETTE["card_inner"])
+        kw.setdefault("border_width", 0)
+        super().__init__(master, corner_radius=10, **kw)
         self.labels = {}
         tiles = [
             ("found",    "Найдено",   "0",    PALETTE["text"]),
@@ -5064,15 +5362,15 @@ class StatsWidget(ctk.CTkFrame):
             col = i * 2
             self.grid_columnconfigure(col, weight=1, uniform="stat")
             cell = ctk.CTkFrame(self, fg_color="transparent")
-            cell.grid(row=0, column=col, sticky="nsew", pady=12)
-            self.labels[key] = ctk.CTkLabel(cell, text=val, text_color=color, height=30,
-                                            font=ctk.CTkFont(family="Segoe UI Semilight", size=25))
+            cell.grid(row=0, column=col, sticky="nsew", pady=6 if compact else 10)
+            self.labels[key] = ctk.CTkLabel(cell, text=val, text_color=color, height=26 if compact else 30,
+                                            font=ctk.CTkFont(family="Segoe UI Semilight", size=20 if compact else 24))
             self.labels[key].pack()
             ctk.CTkLabel(cell, text=title.upper(), font=F(10, "bold"), height=14,
                          text_color=PALETTE["text_faint"]).pack()
             if i < len(tiles) - 1:
                 tk.Frame(self, bg=PALETTE["border"], width=1, height=1, bd=0,
-                         highlightthickness=0).grid(row=0, column=col + 1, sticky="ns", pady=16)
+                         highlightthickness=0).grid(row=0, column=col + 1, sticky="ns", pady=12)
     
     def update(self, s: DownloadStats):
         snap = s.snapshot()
@@ -5085,8 +5383,16 @@ class StatsWidget(ctk.CTkFrame):
 
 
 class URLList(ctk.CTkScrollableFrame):
-    DOT = {"empty": "border", "valid": "success", "invalid": "danger",
-           "pending": "border", "running": "gold", "success": "success", "error": "danger"}
+    """Список ссылок. У каждой строки номер и метка справа: какой сайт распознан и что с объявлением сейчас."""
+    STATE = {  # состояние -> (цвет текста метки, текст по умолчанию)
+        "empty":   ("text_faint", ""),
+        "valid":   ("text_dim", ""),
+        "invalid": ("danger", "сайт не поддерживается"),
+        "pending": ("text_dim", "в очереди"),
+        "running": ("accent_text", "скачивается…"),
+        "success": ("success", "готово"),
+        "error":   ("danger", "не получилось"),
+    }
 
     def __init__(self, master, **kw):
         kw.setdefault("fg_color", "transparent")
@@ -5099,69 +5405,88 @@ class URLList(ctk.CTkScrollableFrame):
         except Exception:
             pass
         self.entries = []
+        self.on_change = None
         self.add_row()
     
-    def _dot(self, widget, state: str):
-        widget.configure(fg_color=PALETTE[self.DOT.get(state, "border")])
+    def _mark(self, e: dict, state: str, text: Optional[str] = None):
+        color, default = self.STATE.get(state, self.STATE["empty"])
+        if text is None:
+            text = default
+            if state == "valid":
+                u = e["entry"].get().strip()
+                text = SITE_NAMES.get(detect_site(u if u.startswith("http") else "https://" + u), "")
+        e["state"] = state
+        e["chip"].configure(text=text, text_color=PALETTE[color],
+                            fg_color=PALETTE["card_inner"] if text else "transparent")
+        e["num"].configure(text_color=PALETTE["accent_text" if state in ("running", "success") else "text_faint"])
+    
+    def _renumber(self):
+        for i, e in enumerate(self.entries):
+            e["num"].configure(text=f"{i + 1:02d}")
+        if self.on_change:
+            self.on_change()
     
     def add_row(self, url=""):
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x", pady=3)
-        holder = ctk.CTkFrame(row, width=22, height=40, fg_color="transparent")
-        holder.pack(side="left", padx=(2, 6))
-        holder.pack_propagate(False)
-        status = ctk.CTkFrame(holder, width=9, height=9, corner_radius=5, fg_color=PALETTE["border"])
-        status.place(relx=0.5, rely=0.5, anchor="center")
-        add_tip(holder, "Серый — пусто\nЗелёный — сайт распознан или фото скачаны\n"
-                        "Золотой — в работе\nКрасный — сайт не поддерживается или ошибка")
-        entry = ctk.CTkEntry(row, placeholder_text="Вставьте ссылку на объявление  ·  Ctrl+V",
-                             height=40, corner_radius=10, border_width=1, font=F(13),
-                             fg_color=PALETTE["card_inner"], border_color=PALETTE["border"],
-                             text_color=PALETTE["text"], placeholder_text_color=PALETTE["text_faint"])
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        add_tip(entry, "Скопируйте адрес объявления из браузера и вставьте сюда.\nПоддерживаются: AutoScout24, Otomoto, Mobile.de, Autoplius, Openlane")
-        
-        def _validate(e=None, w=entry, s=status):
-            """Живая проверка: менеджер сразу видит, подходит ли ссылка"""
-            u = w.get().strip()
-            if not u:
-                w.configure(border_color=PALETTE["border"])
-                self._dot(s, "empty")
-                return
-            full = u if u.startswith("http") else "https://" + u
-            if detect_site(full) != "unknown":
-                w.configure(border_color=PALETTE["border"])
-                self._dot(s, "valid")
-            else:
-                w.configure(border_color=PALETTE["danger"])
-                self._dot(s, "invalid")
-        
-        entry.bind("<KeyRelease>", _validate)
-        entry.bind("<FocusIn>",  lambda e, w=entry: w.configure(border_color=PALETTE["gold_dim"]))
-        entry.bind("<FocusOut>", _validate)
-        if url:
-            entry.insert(0, url)
-            _validate()
-        Keyboard.setup(entry)
+        num = ctk.CTkLabel(row, text="01", width=26, height=40, font=ctk.CTkFont(family="Consolas", size=12),
+                           text_color=PALETTE["text_faint"])
+        num.pack(side="left", padx=(2, 6))
         del_btn = ctk.CTkButton(row, text="" if icon("close") else "✕", image=icon("close", 12, PALETTE["text_dim"]),
-                     width=40, height=40, corner_radius=10,
+                     width=36, height=40, corner_radius=10,
                      fg_color="transparent", hover_color=PALETTE["card_inner"],
                      text_color=PALETTE["text_dim"],
                      command=lambda: self._remove(row))
         del_btn.pack(side="right")
         add_tip(del_btn, "Удалить эту строку")
-        self.entries.append({"frame": row, "entry": entry, "status": status})
+        chip = ctk.CTkLabel(row, text="", width=150, height=28, corner_radius=8, font=F(11),
+                            fg_color="transparent", text_color=PALETTE["text_dim"])
+        chip.pack(side="right", padx=(0, 4))
+        add_tip(chip, "Здесь видно, какой сайт распознан и что сейчас происходит с объявлением")
+        entry = ctk.CTkEntry(row, placeholder_text="Вставьте ссылку на объявление  ·  Ctrl+V",
+                             height=40, corner_radius=10, border_width=1, font=F(13),
+                             fg_color=PALETTE["card_inner"], border_color=PALETTE["border"],
+                             text_color=PALETTE["text"], placeholder_text_color=PALETTE["text_faint"])
+        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        add_tip(entry, "Скопируйте адрес объявления из браузера и вставьте сюда.\nПоддерживаются: AutoScout24, Otomoto, Mobile.de, Autoplius, Openlane")
+        item = {"frame": row, "entry": entry, "chip": chip, "num": num, "state": "empty"}
+        
+        def _validate(e=None, w=entry):
+            """Живая проверка: менеджер сразу видит, подходит ли ссылка"""
+            u = w.get().strip()
+            if not u:
+                w.configure(border_color=PALETTE["border"])
+                self._mark(item, "empty")
+            else:
+                full = u if u.startswith("http") else "https://" + u
+                ok = detect_site(full) != "unknown"
+                w.configure(border_color=PALETTE["border"] if ok else PALETTE["danger"])
+                self._mark(item, "valid" if ok else "invalid")
+            if self.on_change:
+                self.on_change()
+        
+        entry.bind("<KeyRelease>", _validate)
+        entry.bind("<FocusIn>",  lambda e, w=entry: w.configure(border_color=PALETTE["gold_dim"]))
+        entry.bind("<FocusOut>", _validate)
+        self.entries.append(item)
+        if url:
+            entry.insert(0, url)
+            _validate()
+        Keyboard.setup(entry)
+        self._renumber()
     
     def _remove(self, row):
         if len(self.entries) <= 1:
             self.entries[0]["entry"].delete(0, "end")
-            self._dot(self.entries[0]["status"], "empty")
+            self._mark(self.entries[0], "empty")
+            self._renumber()
             return
         for i, e in enumerate(self.entries):
             if e["frame"] == row:
                 row.destroy()
                 del self.entries[i]
                 break
+        self._renumber()
     
     def clear_all(self):
         """Удаляет все ссылки"""
@@ -5169,7 +5494,11 @@ class URLList(ctk.CTkScrollableFrame):
             e["frame"].destroy()
         self.entries = self.entries[:1]
         self.entries[0]["entry"].delete(0, "end")
-        self._dot(self.entries[0]["status"], "empty")
+        self._mark(self.entries[0], "empty")
+        self._renumber()
+    
+    def count(self) -> int:
+        return sum(1 for e in self.entries if e["entry"].get().strip())
     
     def get_urls(self) -> List[str]:
         return [u for _, u in self.get_urls_indexed()]
@@ -5184,9 +5513,9 @@ class URLList(ctk.CTkScrollableFrame):
                 result.append((i, u if u.startswith("http") else "https://" + u))
         return result
     
-    def set_status(self, i: int, s: str):
+    def set_status(self, i: int, s: str, text: Optional[str] = None):
         if 0 <= i < len(self.entries):
-            self._dot(self.entries[i]["status"], s)
+            self._mark(self.entries[i], s, text)
     
     def import_file(self):
         path = filedialog.askopenfilename(filetypes=[("Text", "*.txt")])
@@ -5198,12 +5527,270 @@ class URLList(ctk.CTkScrollableFrame):
                 for i, u in enumerate(urls):
                     if i == 0:
                         self.entries[0]["entry"].insert(0, u)
+                        self.entries[0]["entry"].event_generate("<KeyRelease>")
                     else:
                         self.add_row(u)
                 return len(urls)
             except Exception:
                 pass
         return 0
+
+
+class SettingsDialog(Dialog):
+    """Все настройки программы в одном окне: общие, прокси, загрузка. Меняются сразу, без кнопки «Сохранить»."""
+    TABS = [("general", "Общие", "settings"), ("proxy", "Прокси", "globe"), ("download", "Загрузка", "download")]
+    ROTATE = ["Всегда первый из списка", "По очереди на каждое объявление"]
+
+    def __init__(self, app, tab: str = "general"):
+        super().__init__(app, "Настройки", 780, 590)
+        self.app = app
+        self.cfg = app.config
+        P = PALETTE
+        self._results: Queue = Queue()
+        self._nav = {}
+        self.card.grid_columnconfigure(1, weight=1)
+        self.card.grid_rowconfigure(0, weight=1)
+
+        nav = ctk.CTkFrame(self.card, width=190, corner_radius=12, fg_color=P["card_inner"])
+        nav.grid(row=0, column=0, sticky="nsw", padx=(12, 0), pady=12)
+        nav.pack_propagate(False)
+        ctk.CTkLabel(nav, text="НАСТРОЙКИ", font=F(11, "bold"), text_color=P["text_faint"]).pack(
+            anchor="w", padx=18, pady=(18, 12))
+        for key, title, glyph in self.TABS:
+            b = ctk.CTkButton(nav, text=title, anchor="w", height=40, corner_radius=9, font=F(13),
+                              image=icon(glyph, 15, P["text_dim"]), compound="left",
+                              fg_color="transparent", hover_color=P["hover"], text_color=P["text"],
+                              command=lambda k=key: self.show(k))
+            b.pack(fill="x", padx=10, pady=2)
+            self._nav[key] = b
+        ctk.CTkLabel(nav, text="Изменения сохраняются\nсразу", font=F(11), justify="left",
+                     text_color=P["text_faint"]).pack(side="bottom", anchor="w", padx=18, pady=16)
+
+        self.body = ctk.CTkFrame(self.card, fg_color="transparent")
+        self.body.grid(row=0, column=1, sticky="nsew", padx=(22, 22), pady=(16, 0))
+        foot = ctk.CTkFrame(self.card, fg_color="transparent")
+        foot.grid(row=1, column=1, sticky="ew", padx=22, pady=(8, 16))
+        ctk.CTkButton(foot, text="Готово", width=150, height=40, corner_radius=10, font=F(13, "bold"),
+                      fg_color=P["gold"], hover_color=P["gold_hover"], text_color=P["on_gold"],
+                      command=self.close).pack(side="right")
+        self.pages = {"general": self._page_general(), "proxy": self._page_proxy(), "download": self._page_download()}
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda e: self.close())
+        self.show(tab)
+        self.after(200, self._poll)
+
+    # ── общие детали ──
+    def _page(self, title: str, hint: str):
+        P = PALETTE
+        page = ctk.CTkFrame(self.body, fg_color="transparent")
+        ctk.CTkLabel(page, text=title, font=F(19, "bold"), text_color=P["text"], anchor="w").pack(anchor="w")
+        ctk.CTkLabel(page, text=hint, font=F(12), text_color=P["text_dim"], anchor="w", justify="left",
+                     wraplength=500).pack(anchor="w", pady=(2, 12))
+        return page
+
+    def _row(self, page, title: str, hint: str = ""):
+        """Строка настройки: слева название и пояснение, справа — сам переключатель"""
+        P = PALETTE
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.pack(fill="x", pady=5)
+        text = ctk.CTkFrame(row, fg_color="transparent")
+        text.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(text, text=title, font=F(13), text_color=P["text"], anchor="w", height=20).pack(anchor="w")
+        if hint:
+            ctk.CTkLabel(text, text=hint, font=F(11), text_color=P["text_faint"], anchor="w", height=16,
+                         justify="left", wraplength=360).pack(anchor="w")
+        return row
+
+    def _switch(self, row, var, command=None):
+        P = PALETTE
+        sw = ctk.CTkSwitch(row, text="", variable=var, width=46, switch_width=42, switch_height=22,
+                           progress_color=P["gold"], button_color="#FFFFFF", button_hover_color="#F2F2F2",
+                           fg_color=P["border"], command=command or self.apply)
+        sw.pack(side="right")
+        return sw
+
+    def _menu(self, row, values, width, var=None, command=None):
+        P = PALETTE
+        m = ctk.CTkOptionMenu(row, values=values, width=width, height=32, corner_radius=8, font=F(12),
+                              fg_color=P["card_inner"], button_color=P["card_inner"], button_hover_color=P["hover"],
+                              text_color=P["text"], dropdown_fg_color=P["card"], dropdown_hover_color=P["hover"],
+                              dropdown_text_color=P["text"], dropdown_font=F(12), variable=var,
+                              command=command or (lambda _: self.apply()))
+        m.pack(side="right")
+        return m
+
+    def _line(self, page):
+        tk.Frame(page, bg=PALETTE["border"], height=1, bd=0, highlightthickness=0).pack(fill="x", pady=8)
+
+    # ── страницы ──
+    def _page_general(self):
+        P = PALETTE
+        page = self._page("Общие", "Куда сохранять объявления и как программа ведёт себя во время работы.")
+        row = self._row(page, "Папка для объявлений")
+        ghost_button(row, "Изменить", self.app._browse, "edit", width=110, height=32, accent=True).pack(side="right")
+        ctk.CTkLabel(page, textvariable=self.app.folder_var, font=F(12), text_color=P["text_dim"], anchor="w",
+                     fg_color=P["card_inner"], corner_radius=8, height=34).pack(fill="x", pady=(0, 2))
+        self._line(page)
+        self._switch(self._row(page, "Скрытый браузер", "Браузер работает невидимо в фоне. Рекомендуется"),
+                     self.app.headless_var, self.app._save)
+        self._switch(self._row(page, "Открывать папку в конце", "Когда фото скачаются — папка откроется сама"),
+                     self.app.auto_open_var, self.app._save)
+        self.sound_var = ctk.BooleanVar(value=self.cfg.sound_notification)
+        self._switch(self._row(page, "Звуковой сигнал", "Короткий звук, когда загрузка закончилась"), self.sound_var)
+        self.auto_update_var = ctk.BooleanVar(value=self.cfg.auto_update)
+        self._switch(self._row(page, "Проверять обновления при запуске",
+                               "Если вышла новая версия, программа предложит обновиться"), self.auto_update_var)
+        return page
+
+    def _page_proxy(self):
+        P = PALETTE
+        page = self._page("Прокси", "Нужен, если сайт не открывается с вашего адреса или просит проверку «я не робот». "
+                                    "Через прокси открываются страницы объявлений; сами фото скачиваются напрямую.")
+        self.proxy_on_var = ctk.BooleanVar(value=self.cfg.proxy_enabled)
+        self._switch(self._row(page, "Использовать прокси"), self.proxy_on_var)
+        ctk.CTkLabel(page, text="Список прокси — по одному в строке", font=F(12), text_color=P["text_dim"],
+                     anchor="w").pack(anchor="w", pady=(6, 4))
+        self.proxy_box = ctk.CTkTextbox(page, height=104, corner_radius=10, wrap="none",
+                                        font=ctk.CTkFont(family="Consolas", size=12),
+                                        fg_color=P["log_bg"], text_color=P["log_text"], border_width=1,
+                                        border_color=P["border"], scrollbar_button_color=P["border"],
+                                        scrollbar_button_hover_color=P["gold_dim"])
+        self.proxy_box.pack(fill="x")
+        self.proxy_box.insert("1.0", self.cfg.proxy)
+        Keyboard.setup(self.proxy_box)
+        self.proxy_box.bind("<KeyRelease>", lambda e: self.apply())
+        self.proxy_box.bind("<FocusOut>", lambda e: self.apply())
+        ctk.CTkLabel(page, font=F(11), text_color=P["text_faint"], anchor="w", justify="left",
+                     text="Подходят записи:  ip:порт   ·   ip:порт:логин:пароль   ·   логин:пароль@ip:порт\n"
+                          "Для SOCKS добавьте в начале socks5://").pack(anchor="w", pady=(5, 6))
+        self.rotate_var = ctk.StringVar(value=self.ROTATE[1 if self.cfg.proxy_rotate else 0])
+        self._menu(self._row(page, "Если прокси несколько"), self.ROTATE, 270, self.rotate_var)
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 6))
+        self.check_btn = ghost_button(row, "Проверить прокси", self.check, "check", width=170, height=34, accent=True)
+        self.check_btn.pack(side="left")
+        self.proxy_note = ctk.CTkLabel(row, text="", font=F(12), text_color=P["text_dim"], anchor="w")
+        self.proxy_note.pack(side="left", padx=12)
+        self.result_box = ctk.CTkTextbox(page, height=96, corner_radius=10, wrap="none",
+                                         font=ctk.CTkFont(family="Consolas", size=12),
+                                         fg_color=P["card_inner"], text_color=P["log_text"], border_width=0)
+        self.result_box.pack(fill="both", expand=True)
+        for tag, color in (("ok", P["success"]), ("err", P["danger"]), ("dim", P["text_faint"])):
+            self.result_box.tag_config(tag, foreground=color)
+        self._note()
+        self._say([("Нажмите «Проверить прокси» — программа попробует выйти в интернет через каждый адрес.", "dim")])
+        return page
+
+    def _page_download(self):
+        page = self._page("Загрузка", "Скорость скачивания и то, какие картинки попадают в папку объявления.")
+        self.workers_var = ctk.StringVar(value=str(self.cfg.download_workers))
+        self._menu(self._row(page, "Потоков загрузки", "Сколько фото скачивается одновременно. Стандарт: 8"),
+                   ["4", "6", "8", "12", "16"], 90, self.workers_var)
+        self.cache_var = ctk.StringVar(value=str(self.cfg.cache_size_mb))
+        self._menu(self._row(page, "Кэш, МБ", "Память под временные файлы. Стандарт: 512"),
+                   ["256", "512", "1024", "2048"], 90, self.cache_var)
+        self._line(page)
+        self.skip_var = ctk.BooleanVar(value=self.cfg.skip_validation)
+        self._switch(self._row(page, "Сохранять и маленькие картинки",
+                               "Выключено — фото меньше 300 px пропускаются. Рекомендуется выключить"), self.skip_var)
+        self.keep_var = ctk.BooleanVar(value=self.cfg.keep_rejected)
+        self._switch(self._row(page, f"Отсеянные ИИ фото складывать в папку «{REJECTED_DIR}»",
+                               "Рекламные слайды и посторонние картинки не удаляются, а лежат отдельно — "
+                               "можно проверить, что ИИ не убрал лишнего"), self.keep_var)
+        return page
+
+    # ── поведение ──
+    def show(self, key: str):
+        P = PALETTE
+        key = key if key in self.pages else "general"
+        for k, page in self.pages.items():
+            page.pack_forget()
+            self._nav[k].configure(fg_color="transparent", text_color=P["text"])
+        self.pages[key].pack(fill="both", expand=True)
+        self._nav[key].configure(fg_color=P["card"], text_color=P["accent_text"])
+
+    def apply(self, *_):
+        c = self.cfg
+        c.sound_notification = self.sound_var.get()
+        c.auto_update = self.auto_update_var.get()
+        c.proxy_enabled = self.proxy_on_var.get()
+        c.proxy = self.proxy_box.get("1.0", "end").strip()
+        c.proxy_rotate = self.rotate_var.get() == self.ROTATE[1]
+        c.download_workers = int(self.workers_var.get())
+        c.cache_size_mb = int(self.cache_var.get())
+        c.skip_validation = self.skip_var.get()
+        c.keep_rejected = self.keep_var.get()
+        c.save()
+        self._note()
+        self.app.refresh_proxy_status()
+
+    def _note(self):
+        good, bad = parse_proxy_list(self.proxy_box.get("1.0", "end"))
+        if bad:
+            self.proxy_note.configure(text=f"Не разобрать: {bad[0][:34]}", text_color=PALETTE["danger"])
+        elif good:
+            self.proxy_note.configure(text=f"Адресов в списке: {len(good)}", text_color=PALETTE["text_dim"])
+        else:
+            self.proxy_note.configure(text="Список пуст", text_color=PALETTE["text_faint"])
+
+    def _say(self, lines, clear: bool = True):
+        self.result_box.configure(state="normal")
+        if clear:
+            self.result_box.delete("1.0", "end")
+        for text, tag in lines:
+            self.result_box.insert("end", text + "\n", tag)
+        self.result_box.configure(state="disabled")
+
+    def check(self):
+        self.apply()
+        good, bad = parse_proxy_list(self.cfg.proxy)
+        if not good:
+            self._say([("В списке нет ни одного понятного адреса.", "err")])
+            return
+        self.check_btn.configure(state="disabled", text="Проверяю…")
+        self._say([(f"Проверяю адресов: {len(good)}. Это займёт до 15 секунд.", "dim")])
+        self._pending = len(good)
+
+        def work(spec):
+            try:
+                ok, text = check_proxy(spec)
+            except Exception as e:
+                ok, text = False, str(e)[:60]
+            self._results.put((spec, ok, text))
+        for spec in good:
+            Thread(target=work, args=(spec,), daemon=True).start()
+
+    def _poll(self):
+        try:
+            if not self.winfo_exists():
+                return
+            first = True
+            while True:
+                try:
+                    spec, ok, text = self._results.get_nowait()
+                except Empty:
+                    break
+                if getattr(self, "_pending", 0) and first and self.result_box.get("1.0", "2.0").startswith("Проверяю"):
+                    self._say([])
+                first = False
+                self._say([(f"{'✓' if ok else '✗'}  {spec.host}:{spec.port}   {text}", "ok" if ok else "err")], clear=False)
+                self._pending -= 1
+                if self._pending <= 0:
+                    self.check_btn.configure(state="normal", text="Проверить прокси")
+            self.after(200, self._poll)
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            self.apply()
+        except Exception:
+            pass
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -5530,6 +6117,27 @@ class App(ctk.CTk):
         side_box.grid(row=0, column=0, sticky="nsew")
         side_box.grid_propagate(False)
         side_box.pack_propagate(False)
+        
+        # Низ панели: версия и обновления — всегда на одном месте, не прокручиваются
+        foot = ctk.CTkFrame(side_box, corner_radius=0, fg_color="transparent")
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(foot, bg=P["border"], height=1, bd=0, highlightthickness=0).pack(fill="x", padx=22)
+        frow = ctk.CTkFrame(foot, fg_color="transparent")
+        frow.pack(fill="x", padx=22, pady=(10, 12))
+        ctk.CTkLabel(frow, text=f"Версия {VERSION}", font=F(11), text_color=P["text_faint"]).pack(side="left")
+        babout = ctk.CTkButton(frow, text="" if icon("info") else "i", image=icon("info", 14, P["text_dim"]),
+                               width=30, height=28, corner_radius=8, fg_color="transparent", hover_color=INNER,
+                               text_color=P["text_dim"], command=self._show_about)
+        babout.pack(side="right")
+        add_tip(babout, "О программе")
+        self.upd_btn = ctk.CTkButton(frow, text="Обновления", width=112, height=28, corner_radius=8, font=F(11),
+                                     image=icon("refresh", 12, P["text_dim"]), compound="left",
+                                     fg_color="transparent", hover_color=INNER, text_color=P["text_dim"],
+                                     border_width=1, border_color=P["border"],
+                                     command=lambda: self.check_updates(manual=True))
+        self.upd_btn.pack(side="right", padx=(0, 4))
+        add_tip(self.upd_btn, "Проверить, не вышла ли новая версия программы")
+        
         if self._compact:
             side = ctk.CTkScrollableFrame(side_box, corner_radius=0, fg_color="transparent",
                                           scrollbar_button_color=P["border"],
@@ -5580,28 +6188,6 @@ class App(ctk.CTk):
                 add_tip(lbl, tip)
             return row
         
-        # ── Настройки ──
-        section("НАСТРОЙКИ")
-        self.headless_var = ctk.BooleanVar(value=self.config.headless)
-        check("Скрытый браузер", self.headless_var, "Включено — браузер работает невидимо в фоне (рекомендуется)")
-        self.auto_open_var = ctk.BooleanVar(value=self.config.auto_open_folder)
-        check("Открывать папку в конце", self.auto_open_var, "Когда фото скачаются — папка откроется сама")
-        row = field("Тема", "Светлая или тёмная рабочая область")
-        self.theme_menu = menu(row, ["Тёмная", "Светлая"], 120,
-                               lambda label: self.set_theme("light" if label == "Светлая" else "dark"))
-        self.theme_menu.set("Светлая" if current_theme() == "light" else "Тёмная")
-        self.theme_menu.pack(side="right")
-        
-        ctk.CTkLabel(side, text="Прокси", font=F(12), text_color=P["text_dim"]).pack(anchor="w", padx=22, pady=(8, 3))
-        self.proxy_var = ctk.StringVar(value=self.config.proxy)
-        pe = ctk.CTkEntry(side, textvariable=self.proxy_var, height=32, corner_radius=8, border_width=1, font=F(12),
-                          placeholder_text="не используется", fg_color=INNER, border_color=P["border"],
-                          text_color=P["text"], placeholder_text_color=P["text_faint"])
-        pe.pack(fill="x", padx=22)
-        Keyboard.setup(pe)
-        pe.bind("<KeyRelease>", lambda e: self._save())
-        add_tip(pe, "Адрес вида http://ip:port. Оставьте пустым, если прокси не нужен")
-        
         # ── ИИ-фильтр ──
         ai_row = section("ИИ-ФИЛЬТР")
         self.ai_status = ctk.CTkLabel(ai_row, text="загружается", font=F(11), text_color=P["text_faint"], height=14)
@@ -5631,43 +6217,84 @@ class App(ctk.CTk):
         self.threshold.set(self.config.ai_threshold)
         self.threshold.pack(fill="x", padx=20, pady=(0, 2))
         
-        # ── Скорость ──
-        section("СКОРОСТЬ")
-        row = field("Потоков загрузки", "Сколько фото скачивается одновременно. Стандарт: 8")
-        self.workers_var = ctk.StringVar(value=str(self.config.download_workers))
-        m = menu(row, ["4", "6", "8", "12", "16"], 76, lambda _: self._save())
-        m.configure(variable=self.workers_var)
-        m.pack(side="right")
-        row = field("Кэш, МБ", "Память под временные файлы. Стандарт: 512")
-        self.cache_var = ctk.StringVar(value=str(self.config.cache_size_mb))
-        m = menu(row, ["256", "512", "1024", "2048"], 76, lambda _: self._save())
-        m.configure(variable=self.cache_var)
-        m.pack(side="right")
-        self.skip_var = ctk.BooleanVar(value=self.config.skip_validation)
-        check("Сохранять и маленькие картинки", self.skip_var,
-              "Выключено — фото меньше 300 px пропускаются (рекомендуется)", pady=(8, 14))
+        # ── Работа ──
+        section("РАБОТА")
+        self.headless_var = ctk.BooleanVar(value=self.config.headless)
+        check("Скрытый браузер", self.headless_var, "Включено — браузер работает невидимо в фоне (рекомендуется)")
+        self.auto_open_var = ctk.BooleanVar(value=self.config.auto_open_folder)
+        check("Открывать папку в конце", self.auto_open_var, "Когда фото скачаются — папка откроется сама")
+        
+        # ── Прокси: состояние на виду, сам список — в настройках ──
+        section("ПРОКСИ")
+        prow = ctk.CTkFrame(side, fg_color=INNER, corner_radius=10)
+        prow.pack(fill="x", padx=22, pady=(0, 6))
+        self.proxy_dot = ctk.CTkFrame(prow, width=8, height=8, corner_radius=4, fg_color=P["text_faint"])
+        self.proxy_dot.pack(side="left", padx=(12, 8), pady=14)
+        self.proxy_lbl = ctk.CTkLabel(prow, text="", font=F(12), text_color=P["text"], anchor="w")
+        self.proxy_lbl.pack(side="left", fill="x", expand=True)
+        bpx = ctk.CTkButton(prow, text="Настроить", width=88, height=26, corner_radius=7, font=F(11),
+                            fg_color="transparent", hover_color=P["hover"], text_color=P["gold"],
+                            border_width=1, border_color=P["border"],
+                            command=lambda: self.open_settings("proxy"))
+        bpx.pack(side="right", padx=8)
+        add_tip(bpx, "Вписать адреса прокси, проверить их и выбрать порядок")
+        self.refresh_proxy_status()
+        
+        more = ctk.CTkButton(side, text="Все настройки", height=34, corner_radius=9, font=F(12), anchor="w",
+                             image=icon("settings", 14, P["text_dim"]), compound="left",
+                             fg_color="transparent", hover_color=INNER, text_color=P["text_dim"],
+                             command=lambda: self.open_settings("general"))
+        more.pack(fill="x", padx=14, pady=(8, 10))
+        add_tip(more, "Папка, прокси, скорость загрузки, звук, обновления")
         
         # ══════════ РАБОЧАЯ ОБЛАСТЬ ══════════
         P = PALETTE   # рабочая область — в цветах выбранной темы
         INNER = P["card_inner"]
         main = ctk.CTkFrame(self, fg_color="transparent")
-        main.grid(row=0, column=1, sticky="nsew", padx=22, pady=20)
+        main.grid(row=0, column=1, sticky="nsew", padx=22, pady=(14, 18))
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(3, weight=1)
         
-        # Куда сохраняем — всегда на виду, меняется в один клик
+        # ── Верхняя строка: что это за экран и то, что нужно редко — тема, настройки, инструкция ──
+        top = ctk.CTkFrame(main, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        tbox = ctk.CTkFrame(top, fg_color="transparent")
+        tbox.pack(side="left")
+        ctk.CTkLabel(tbox, text="Загрузка фото", font=ctk.CTkFont(family="Segoe UI Semibold", size=20),
+                     text_color=P["text"], height=26, anchor="w").pack(anchor="w")
+        self.top_hint = ctk.CTkLabel(tbox, text="", font=F(11), text_color=P["text_faint"], height=16, anchor="w")
+        self.top_hint.pack(anchor="w")
+        
+        bguide = line_button(top, "Инструкция", self.open_guide, "help", width=124, height=36, corner_radius=10)
+        bguide.pack(side="right")
+        add_tip(bguide, "Как пользоваться программой, с картинками. Клавиша F1")
+        self.bind("<F1>", lambda e: self.open_guide())
+        bset = ghost_button(top, "Настройки", lambda: self.open_settings("general"), "settings",
+                            width=124, height=36, corner_radius=10)
+        bset.pack(side="right", padx=8)
+        add_tip(bset, "Прокси, папка, скорость загрузки и другое")
+        
+        # переключатель темы: два значка в одной «таблетке»
+        pill = ctk.CTkFrame(top, corner_radius=10, fg_color=INNER, border_width=1, border_color=P["border"])
+        pill.pack(side="right")
+        now = current_theme()
+        for name, glyph, tip in (("light", "sun", "Светлая тема"), ("dark", "moon", "Тёмная тема")):
+            on = name == now
+            b = ctk.CTkButton(pill, text="" if icon(glyph) else ("☀" if name == "light" else "☾"),
+                              image=icon(glyph, 15, P["accent_text"] if on else P["text_faint"]),
+                              width=38, height=28, corner_radius=8,
+                              fg_color=P["card"] if on else "transparent", hover_color=P["hover"],
+                              border_width=1 if on else 0, border_color=P["border"],
+                              text_color=P["text"], command=lambda n=name: self.set_theme(n))
+            b.pack(side="left", padx=(4, 0) if name == "light" else (2, 4), pady=4)
+            add_tip(b, tip)
+        
+        # ── 01 Куда сохраняем — всегда на виду, меняется в один клик ──
         fbar = ctk.CTkFrame(main, corner_radius=14, fg_color=P["card"], border_width=1, border_color=P["border"])
-        fbar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        ctk.CTkLabel(fbar, text="СОХРАНЯТЬ В", font=F(10, "bold"),
-                     text_color=P["text_faint"]).pack(side="left", padx=(18, 12), pady=13)
-        self.upd_btn = ctk.CTkButton(fbar, text=f"v{VERSION}", width=84, height=30, corner_radius=8, font=F(11),
-                                     image=icon("refresh", 12, P["text_dim"]), compound="left",
-                                     fg_color="transparent", hover_color=INNER, text_color=P["text_dim"],
-                                     command=lambda: self.check_updates(manual=True))
-        self.upd_btn.pack(side="right", padx=(2, 10))
-        add_tip(self.upd_btn, "Проверить обновления программы")
+        fbar.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        step_label(fbar, "01", "Куда сохранять").pack(side="left", padx=(18, 14), pady=13)
         bo = ghost_button(fbar, "Открыть", self._open_folder, "folder", width=100, height=30)
-        bo.pack(side="right", padx=4)
+        bo.pack(side="right", padx=(4, 12))
         add_tip(bo, "Открыть эту папку в Проводнике")
         bch = ghost_button(fbar, "Изменить", self._browse, "edit", width=104, height=30, accent=True)
         bch.pack(side="right", padx=4)
@@ -5677,8 +6304,9 @@ class App(ctk.CTk):
         self.folder_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
         add_tip(self.folder_lbl, "Внутри создаётся папка с датой, а в ней — папка на каждое объявление")
         
-        url_card = Card(main, title="Ссылки на объявления")
-        url_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        # ── 02 Ссылки ──
+        url_card = Card(main, title="Ссылки на объявления", step="02")
+        url_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         bc = line_button(url_card.head, "Очистить", lambda: self.url_list.clear_all(), "delete", width=104, height=28)
         bc.pack(side="right")
         add_tip(bc, "Убрать все ссылки")
@@ -5690,23 +6318,23 @@ class App(ctk.CTk):
         ba.pack(side="right")
         add_tip(ba, "Добавить строку для ещё одной ссылки")
         
-        self.url_list = URLList(url_card, height=46 if self._compact else 190)
+        self.url_list = URLList(url_card, height=46 if self._compact else 168)
         self.url_list.pack(fill="x", padx=12, pady=(0, 12))
+        self.url_list.on_change = self._on_urls_changed
         
-        self.stats_widget = StatsWidget(main)
-        self.stats_widget.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        
-        log_card = Card(main, title="Журнал")
+        # ── 03 Ход работы: цифры, состояние и журнал в одной карточке ──
+        log_card = Card(main, title="Ход работы", step="03")
         log_card.grid(row=3, column=0, sticky="nsew")
         rb = line_button(log_card.head, "Отчёт для разработчика", self._make_report, "report", width=196, height=28)
         rb.pack(side="right")
         add_tip(rb, "Если сайт не открылся или фото скачались не так: кнопка сохранит на рабочий стол файл "
                     "с журналом и снимками последних страниц. Его нужно отправить разработчику")
-        
-        bclr = line_button(log_card.head, "Очистить", self.clear_log, "delete",
-                           width=104, height=28)
+        bclr = line_button(log_card.head, "Очистить", self.clear_log, "delete", width=104, height=28)
         bclr.pack(side="right", padx=8)
         add_tip(bclr, "Очистить журнал")
+        
+        self.stats_widget = StatsWidget(log_card, compact=self._compact)
+        self.stats_widget.pack(fill="x", padx=14, pady=(0, 10))
         
         status_row = ctk.CTkFrame(log_card, fg_color="transparent")
         status_row.pack(fill="x", padx=18, pady=(0, 8))
@@ -5734,19 +6362,20 @@ class App(ctk.CTk):
             self.log_box.tag_config(tag, foreground=color)
         Keyboard.setup(self.log_box)
         
+        # ── Главное действие ──
         ctrl = ctk.CTkFrame(main, fg_color="transparent")
-        ctrl.grid(row=4, column=0, sticky="ew", pady=(14, 0))
+        ctrl.grid(row=4, column=0, sticky="ew", pady=(12, 0))
         
-        self.start_btn = ctk.CTkButton(ctrl, text="Скачать фото", font=F(14, "bold"),
-                                       image=icon("play", 14, P["on_gold"]), compound="left",
-                                       height=46, width=180, corner_radius=10,
+        self.start_btn = ctk.CTkButton(ctrl, text="Скачать фото", font=F(15, "bold"),
+                                       image=icon("download", 16, P["on_gold"]), compound="left",
+                                       height=48, width=230, corner_radius=12,
                                        fg_color=P["gold"], hover_color=P["gold_hover"],
                                        text_color=P["on_gold"], text_color_disabled="#6B5F45",
                                        command=self.start)
         self.start_btn.pack(side="left", padx=(0, 10))
         add_tip(self.start_btn, "Начать скачивание фото по всем ссылкам")
         
-        self.stop_btn = ctk.CTkButton(ctrl, text="Стоп", height=46, width=112, corner_radius=10, font=F(13, "bold"),
+        self.stop_btn = ctk.CTkButton(ctrl, text="Стоп", height=48, width=112, corner_radius=12, font=F(13, "bold"),
                                       image=icon("stop", 12, P["danger"]), compound="left",
                                       fg_color="transparent", border_width=1, border_color=P["border"],
                                       hover_color=P["danger_hover"], text_color=P["danger"],
@@ -5754,18 +6383,53 @@ class App(ctk.CTk):
         self.stop_btn.pack(side="left", padx=(0, 10))
         add_tip(self.stop_btn, "Прервать — уже скачанные фото останутся")
         
-        babout = line_button(ctrl, "" if icon("info") else "i", self._show_about, "info", width=46, height=46,
-                             corner_radius=10)
-        babout.pack(side="right", padx=(10, 0))
-        add_tip(babout, "О программе")
-        bguide = line_button(ctrl, "Инструкция", self.open_guide, "help", width=124, height=46, corner_radius=10)
-        bguide.pack(side="right", padx=(10, 0))
-        add_tip(bguide, "Как пользоваться программой, с картинками. Клавиша F1")
-        self.bind("<F1>", lambda e: self.open_guide())
-        bfo = ghost_button(ctrl, "Папка с фото", self._open_folder, "folder", width=140, height=46,
-                           corner_radius=10, accent=True)
+        bfo = ghost_button(ctrl, "Папка с фото", self._open_folder, "folder", width=150, height=48,
+                           corner_radius=12, accent=True)
         bfo.pack(side="right")
         add_tip(bfo, "Открыть папку с фото")
+        self._on_urls_changed()
+    
+    def _on_urls_changed(self):
+        """Подпись под заголовком и текст главной кнопки следуют за числом ссылок"""
+        try:
+            n = self.url_list.count()
+            words = "ссылка" if n % 10 == 1 and n % 100 != 11 else \
+                    "ссылки" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "ссылок"
+            self.top_hint.configure(text="Вставьте ссылку на объявление и нажмите «Скачать фото»" if not n
+                                    else f"В списке {n} {words} — можно скачивать")
+            self.start_btn.configure(text="Скачать фото" if n < 2 else f"Скачать фото  ·  {n}")
+        except Exception:
+            pass
+    
+    def refresh_proxy_status(self):
+        """Строка «Прокси» в боковой панели"""
+        try:
+            n = len(self.config.active_proxies())
+            if not n:
+                text, color = "выключен", DARK["text_faint"]
+            else:
+                word = "адрес" if n == 1 else "адреса" if n in (2, 3, 4) else "адресов"
+                text = f"{n} {word}" + (" · по очереди" if self.config.proxy_rotate and n > 1 else "")
+                color = DARK["success"]
+            self.proxy_lbl.configure(text=text)
+            self.proxy_dot.configure(fg_color=color)
+        except Exception:
+            pass
+    
+    def open_settings(self, tab: str = "general"):
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo("Настройки", "Настройки можно открыть, когда загрузка закончится.", parent=self)
+            return None
+        dlg = getattr(self, "_settings", None)
+        try:
+            if dlg is not None and dlg.winfo_exists():
+                dlg.show(tab)
+                dlg.lift()
+                return dlg
+        except Exception:
+            pass
+        self._settings = SettingsDialog(self, tab)
+        return self._settings
     
     def open_guide(self):
         """Инструкция с картинками открывается в браузере"""
@@ -5813,7 +6477,6 @@ class App(ctk.CTk):
         if name == current_theme():
             return
         if self.worker and self.worker.is_alive():
-            self.theme_menu.set("Светлая" if current_theme() == "light" else "Тёмная")
             messagebox.showinfo("Тема", "Тему можно сменить, когда загрузка закончится.", parent=self)
             return
         self.after(20, lambda: self._rebuild(name))
@@ -5826,6 +6489,7 @@ class App(ctk.CTk):
         apply_theme(theme)
         for child in self.winfo_children():
             child.destroy()
+        self._settings = None
         self.setup_ui()
         for u in [u for u in urls if u]:
             first = self.url_list.entries[0]["entry"]
@@ -5840,8 +6504,7 @@ class App(ctk.CTk):
             self.ai_status.configure(text="● готов", text_color=DARK["success"])
         info = getattr(self, "_update_info", None)
         if info:
-            self.upd_btn.configure(text=f"Обновить до {info['version']}", text_color=PALETTE["accent_text"], width=158,
-                                   image=icon("download", 12, PALETTE["accent_text"]))
+            self._mark_update(info)
         self.after(60, lambda: tint_title_bar(self))
     
     def _browse(self):
@@ -5903,12 +6566,16 @@ class App(ctk.CTk):
                 self.queue.put(("update", None, str(e), manual))
         Thread(target=work, daemon=True).start()
     
+    def _mark_update(self, info):
+        """Кнопка внизу панели превращается в «Обновить до …»"""
+        self.upd_btn.configure(text=f"Обновить до {info['version']}", text_color=DARK["gold"], width=150,
+                               border_color=DARK["gold_dim"], image=icon("download", 12, DARK["gold"]))
+    
     def _on_update_info(self, info, error, manual: bool):
         self._upd_busy = False
-        self.upd_btn.configure(text=f"v{VERSION}")
+        self.upd_btn.configure(text="Обновления")
         if info:
-            self.upd_btn.configure(text=f"Обновить до {info['version']}", text_color=PALETTE["accent_text"], width=158,
-                                   image=icon("download", 12, PALETTE["accent_text"]))
+            self._mark_update(info)
             self._update_info = info
             if manual or info["version"] != self.config.skipped_version:
                 self.config.skipped_version = info["version"]  # сам больше не всплывает, кнопка остаётся
@@ -5978,13 +6645,9 @@ class App(ctk.CTk):
     def _save(self):
         self.config.save_folder = self.folder_var.get()
         self.config.headless = self.headless_var.get()
-        self.config.proxy = self.proxy_var.get().strip()
-        self.config.skip_validation = self.skip_var.get()
         self.config.auto_open_folder = self.auto_open_var.get()
         self.config.use_ai_filter = self.use_ai_var.get()
         self.config.ai_filter_type = self.ai_type_var.get()
-        self.config.cache_size_mb = int(self.cache_var.get())
-        self.config.download_workers = int(self.workers_var.get())
         self.config.save()
     
     def process_queue(self):
@@ -6003,7 +6666,7 @@ class App(ctk.CTk):
                     self.stats = item[1]
                     self.stats_widget.update(self.stats)
                 elif item[0] == "url_status":
-                    self.url_list.set_status(item[1], item[2])
+                    self.url_list.set_status(item[1], item[2], *item[3:4])
                 elif item[0] == "finished":
                     self._on_finished()
                 elif item[0] == "no_browser":
@@ -6108,12 +6771,14 @@ class App(ctk.CTk):
         self.last_folder = None
         self.total_saved_session = 0
         self._session_headless = self.config.headless
-        proxy = self.config.proxy or None
+        proxies = self.config.active_proxies()
+        rotate = self.config.proxy_rotate and len(proxies) > 1
+        proxy = None
         driver = None
         driver_kind = None
+        driver_proxy = None
         total = len(indexed_urls)
-        site_names = {"autoscout24": "AutoScout24", "otomoto": "Otomoto", "mobile_de": "Mobile.de",
-                      "autoplius": "Autoplius.lt", "openlane": "Openlane.eu"}
+        site_names = SITE_NAMES
 
         def quit_driver():
             nonlocal driver, driver_kind
@@ -6136,11 +6801,16 @@ class App(ctk.CTk):
                 try:
                     # Один браузер на все ссылки: не тратим время на запуск для каждого объявления
                     want = "uc" if site == "openlane" else "std"
-                    if driver is None or driver_kind != want:
+                    spec = (proxies[n % len(proxies)] if rotate else proxies[0]) if proxies else None
+                    proxy = ProxyBridge.address_for(spec) if spec else None
+                    if driver is None or driver_kind != want or driver_proxy != proxy:
                         quit_driver()
                         make = create_driver_undetected if want == "uc" else create_driver
                         driver = make(self._session_headless, proxy)
                         driver_kind = want
+                        driver_proxy = proxy
+                        if spec:
+                            self.queue.put(("log", f"🌍 Прокси: {spec.host}:{spec.port}"))
                         self.queue.put(("log", f"🌐 Браузер: {BROWSER_NAMES.get(getattr(driver, 'pg_browser', ''), 'Chrome')}"))
 
                     try:
@@ -6208,7 +6878,7 @@ class App(ctk.CTk):
                         snap = downloader.stats.snapshot()
                         dropped = snap["duplicates"] + snap["filtered_size"] + snap["filtered_ai"]
                         self.queue.put(("log", f"✅ Сохранено {saved} фото, отсеяно {dropped} → {Path(folder).name}"))
-                        self.queue.put(("url_status", idx, "success"))
+                        self.queue.put(("url_status", idx, "success", f"{saved} фото"))
                         self.last_folder = folder
                         self.total_saved_session += saved
                     else:
@@ -6241,7 +6911,7 @@ class App(ctk.CTk):
         if total:
             self.set_status(f"✅ Готово! Скачано {total} фото — папка с ними открыта")
         else:
-            self.set_status("⚠️ Не удалось скачать фото — проверьте ссылки (наведите на ⚠️ рядом со строкой)")
+            self.set_status("⚠️ Не удалось скачать фото — метка справа от ссылки показывает, где ошибка")
         self.log("🏁 Готово!")
         snap = self.stats.snapshot()
         self.log(f"📊 🚗 {snap['exterior_count']} экстерьер, 🪑 {snap['interior_count']} салон")
@@ -6342,7 +7012,7 @@ def run_selftest() -> int:
             app.url_list.entries[0]["entry"].insert(0, "https://www.autoscout24.de/angebote/bmw-318-d-m-sport-diesel-schwarz")
             app.url_list.entries[0]["entry"].event_generate("<KeyRelease>")
             app.url_list.add_row("https://www.otomoto.pl/osobowe/oferta/kia-stinger-2-0-t-gdi-gt-line")
-            app.url_list.set_status(0, "success")
+            app.url_list.set_status(0, "success", "29 фото")
             app.url_list.set_status(1, "running")
             for key, val in (("found", "38"), ("saved", "29"), ("exterior", "10"), ("interior", "19"),
                              ("filtered", "3"), ("time", "0:27")):
@@ -6380,6 +7050,43 @@ def run_selftest() -> int:
             grab(dlg, arg("--shot-update"))
             dlg.destroy()
             app.update()
+        if arg("--shot-settings"):
+            # окно настроек: открываем каждую страницу, вписываем прокси, проверяем разбор и сохранение
+            saved_cfg = (app.config.proxy, app.config.proxy_enabled, app.config.proxy_rotate)
+            dlg = app.open_settings("general")
+            for _ in range(6):
+                app.update()
+                time.sleep(0.1)
+            grab(dlg, arg("--shot-settings").replace(".png", "_general.png"))
+            dlg.show("download")
+            for _ in range(5):
+                app.update()
+                time.sleep(0.1)
+            grab(dlg, arg("--shot-settings").replace(".png", "_download.png"))
+            dlg.show("proxy")
+            dlg.proxy_box.delete("1.0", "end")
+            dlg.proxy_box.insert("1.0", "185.12.44.10:8080\n45.130.22.7:3128:manager:pass123\nsocks5://91.200.14.3:1080")
+            dlg.proxy_on_var.set(True)
+            dlg.rotate_var.set(dlg.ROTATE[1])
+            dlg.apply()
+            if len(app.config.active_proxies()) != 3 or not app.config.proxy_rotate:
+                raise RuntimeError("настройки прокси не сохранились")
+            dlg._say([("✓  185.12.44.10:8080   работает · IP 185.12.44.10 · 0.8 с", "ok"),
+                      ("✓  45.130.22.7:3128   работает · IP 45.130.22.7 · 1.1 с", "ok"),
+                      ("✗  91.200.14.3:1080   не отвечает за 12 с", "err")])
+            for _ in range(6):
+                app.update()
+                time.sleep(0.1)
+            grab(dlg, arg("--shot-settings"))
+            if "--keep-proxy" not in sys.argv:
+                app.config.proxy, app.config.proxy_enabled, app.config.proxy_rotate = saved_cfg
+                app.config.save()
+                app.refresh_proxy_status()
+            dlg.destroy()
+            app._settings = None
+            for _ in range(4):
+                app.update()
+                time.sleep(0.1)
         if arg("--shot-about"):
             about = app._show_about()
             for _ in range(8):
