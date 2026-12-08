@@ -195,7 +195,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.2.1"
+VERSION = "4.2.2"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══

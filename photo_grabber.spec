@@ -25,6 +25,7 @@ except Exception:
     pass
 
 datas += [
+    ("guide", "guide"),
     ("models/clip_visual_int8.onnx", "models"),
     ("models/text_embeddings.npz", "models"),
     ("icon_luxury_car.ico", "."),
