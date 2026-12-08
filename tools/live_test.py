@@ -155,6 +155,13 @@ def run_listing(driver, site, url, tag, cfg):
     if found:
         rec["size_probe"] = probe_sizes(pipe.session, site, found[0], collector.fallbacks.get(found[0]))
     if EVAL:
+        try:
+            raw = driver.execute_script("var e=document.getElementById('__NEXT_DATA__'); return e ? e.textContent : ''") or ""
+            (OUT / f"{tag}_next.json").write_text(raw, encoding="utf-8")
+            if not found or not raw:
+                (OUT / f"{tag}_page.html").write_text(driver.page_source, encoding="utf-8", errors="replace")
+        except Exception as e:
+            rec["next_data_error"] = str(e)[:100]
         rec["text_files"] = [Path(f).name for f in extractor.save_to_file(info, str(folder)) if f]
         rec["description_chars"] = len(info.description or "")
         for f in folder.glob("photo_*.jpg"):

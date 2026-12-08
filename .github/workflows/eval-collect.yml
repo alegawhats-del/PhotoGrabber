@@ -19,7 +19,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PG_EVAL: "1"
-      PG_PER_SITE: "12"
+      PG_PER_SITE: "5"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
