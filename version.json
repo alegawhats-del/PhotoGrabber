@@ -1,7 +1,7 @@
 {
-  "version": "4.2.2",
+  "version": "4.2.3",
   "date": "2026-12-08",
-  "notes": "Что нового в 4.2.2\n\n- Инструкция с картинками: кнопка «Инструкция» внизу окна или клавиша F1. В ней быстрый старт, разбор окна по номерам, настройки и что делать, если сайт просит проверку.\n- Кнопка «О программе» стала значком справа от «Инструкции».",
-  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.2.2/PhotoGrabber-Setup-4.2.2.exe",
-  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.2.2/PhotoGrabberFree-Setup-4.2.2.exe"
+  "notes": "Что нового в 4.2.3\n\n- Светлая тема: переключатель «Тема» в настройках слева. Ссылки и журнал при переключении сохраняются.\n- Тёмная тема стала светлее и контрастнее: кнопки с рамкой, текст ярче, мелкие подписи крупнее.\n- Инструкция с картинками: кнопка «Инструкция» внизу окна или клавиша F1.",
+  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.2.3/PhotoGrabber-Setup-4.2.3.exe",
+  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.2.3/PhotoGrabberFree-Setup-4.2.3.exe"
 }
