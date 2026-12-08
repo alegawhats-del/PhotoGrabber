@@ -195,7 +195,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.2.2"
+VERSION = "4.2.3"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -4931,7 +4931,7 @@ class StatsWidget(ctk.CTkFrame):
         self.labels = {}
         tiles = [
             ("found",    "Найдено",   "0",    PALETTE["text"]),
-            ("saved",    "Сохранено", "0",    PALETTE["gold"]),
+            ("saved",    "Сохранено", "0",    PALETTE["accent_text"]),
             ("exterior", "Экстерьер", "0",    PALETTE["text"]),
             ("interior", "Салон",     "0",    PALETTE["text"]),
             ("filtered", "Отсеяно",   "0",    PALETTE["text_dim"]),
