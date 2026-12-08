@@ -4326,6 +4326,33 @@ def compose_side_hero(w: int = 300, h: int = 176, k: int = 2) -> Image.Image:
     return base
 
 
+def compose_auth_art(w: int = 360, h: int = 460, k: int = 2) -> Image.Image:
+    """Левая половина окна активации: крупный план автомобиля и название"""
+    W, H = w * k, h * k
+    base = Image.new("RGB", (W, H), PALETTE["sidebar"])
+    try:
+        for ext in (".webp", ".png", ".jpg"):
+            path = find_resource(f"fon{ext}")
+            if path.exists():
+                img = Image.open(str(path)).convert("RGB")
+                scale = H / img.height
+                img = img.resize((int(img.width * scale) + 1, H), Image.LANCZOS)
+                x0 = min(max(0, int(img.width * 0.43)), img.width - W)   # автомобиль в правой части кадра
+                base = img.crop((x0, 0, x0 + W, H))
+                break
+    except Exception as e:
+        logger.warning(f"auth art: {e}")
+    ramp = np.clip(1.0 - np.arange(H, dtype=np.float32) / (H * 0.42), 0.0, 1.0) * 200
+    shade = Image.fromarray(np.tile(ramp.astype(np.uint8)[:, None], (1, W)), "L")
+    base = Image.composite(Image.new("RGB", (W, H), "#07080A"), base, shade)
+    d = ImageDraw.Draw(base)
+    title, sub = pil_font("semibold", 19 * k), pil_font("regular", 12 * k)
+    if title is not None and sub is not None:
+        draw_tracked(d, (34 * k, 40 * k), "PHOTO GRABBER", title, "#FFFFFF", tracking=2.8 * k)
+        draw_tracked(d, (34 * k, 72 * k), "PRO", sub, PALETTE["gold"], tracking=3 * k)
+    return base
+
+
 def compose_splash(w: int = 640, h: int = 360, k: int = 2) -> Image.Image:
     """Заставка: студийный кадр справа, название слева"""
     W, H = w * k, h * k
@@ -4340,10 +4367,11 @@ def compose_splash(w: int = 640, h: int = 360, k: int = 2) -> Image.Image:
     if title is not None:
         x0 = 44 * k
         draw_tracked(d, (x0, 132 * k), "PHOTO GRABBER", title, "#FFFFFF", tracking=3.2 * k)
-        x = draw_tracked(d, (x0, 174 * k), "PRO", sub, PALETTE["gold"], tracking=3 * k)
-        d.text((x + 12 * k, 174 * k), "фото автомобилей из объявлений", font=sub, fill="#B9BECA")
-        d.line([(x0, 212 * k), (x0 + 44 * k, 212 * k)], fill=PALETTE["gold"], width=max(1, k))
-        d.text((x0, H - 40 * k), f"Версия {VERSION}", font=small, fill="#7E8492")
+        draw_tracked(d, (x0, 174 * k), "PRO", sub, PALETTE["gold"], tracking=3 * k)
+        d.line([(x0, 210 * k), (x0 + 44 * k, 210 * k)], fill=PALETTE["gold"], width=max(1, k))
+        d.text((x0, 224 * k), "Фото автомобилей", font=small, fill="#A9AEBB")
+        d.text((x0, 240 * k), "из объявлений", font=small, fill="#A9AEBB")
+        d.text((x0, H - 40 * k), f"Версия {VERSION}", font=small, fill="#6E7482")
     return base
 
 
@@ -4867,7 +4895,8 @@ class StatsWidget(ctk.CTkFrame):
             ctk.CTkLabel(cell, text=title.upper(), font=F(10, "bold"), height=14,
                          text_color=PALETTE["text_faint"]).pack()
             if i < len(tiles) - 1:
-                ctk.CTkFrame(self, width=1, fg_color=PALETTE["border"]).grid(row=0, column=col + 1, sticky="ns", pady=16)
+                ctk.CTkFrame(self, width=1, height=1, corner_radius=0,
+                             fg_color=PALETTE["border"]).grid(row=0, column=col + 1, sticky="ns", pady=16)
     
     def update(self, s: DownloadStats):
         snap = s.snapshot()
@@ -5011,17 +5040,17 @@ class AuthWindow(ctk.CTk):
     def __init__(self):
         super().__init__()
         
-        self.title(f"{APP_NAME}")
-        self.geometry("520x540")
+        self.title("Photo Grabber PRO")
         self.resizable(False, False)
-        
-        # Центрирование окна
-        self.update_idletasks()
-        width = 520
-        height = 540
-        x = (self.winfo_screenwidth() // 2) - (width // 2)
-        y = (self.winfo_screenheight() // 2) - (height // 2)
-        self.geometry(f"{width}x{height}+{x}+{y}")
+        width, height = 780, 460
+        try:
+            scale = float(self._get_window_scaling())
+        except Exception:
+            scale = 1.0
+        x = int((self.winfo_screenwidth() - width * scale) / 2)
+        y = int((self.winfo_screenheight() - height * scale) / 2) - 20
+        self.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
+        self.after(120, lambda: tint_title_bar(self, PALETTE["card"]))
         
         self.result = "none"
         
@@ -5048,136 +5077,78 @@ class AuthWindow(ctk.CTk):
             except:
                 pass
 
-    def _load_background(self):
-        """Ищет fon.webp (или fon.png/jpg) рядом с exe и готовит тёмный премиальный фон"""
-        try:
-            from PIL import Image, ImageFilter
-            
-            bg_path = None
-            for ext in [".webp", ".png", ".jpg", ".jpeg", ".bmp", ".ico"]:
-                cand = find_resource(f"fon{ext}")
-                if cand.exists():
-                    bg_path = cand
-                    break
-            if not bg_path:
-                return None
-            
-            img = Image.open(str(bg_path)).convert("RGB")
-            # cover-масштабирование под окно 520x540 без искажений
-            tw, th = 520, 540
-            ratio = max(tw / img.width, th / img.height)
-            img = img.resize((int(img.width * ratio) + 1, int(img.height * ratio) + 1), Image.LANCZOS)
-            left = (img.width - tw) // 2
-            top = (img.height - th) // 2
-            img = img.crop((left, top, left + tw, top + th))
-            # лёгкое размытие + тёмная вуаль, чтобы карточка читалась
-            img = img.filter(ImageFilter.GaussianBlur(radius=3))
-            img = img.convert("RGBA")
-            overlay = Image.new("RGBA", img.size, (11, 13, 18, 185))  # цвет PALETTE["bg"]
-            img = Image.alpha_composite(img, overlay)
-            
-            logger.info(f"Фон загружен: {bg_path.name}")
-            return ctk.CTkImage(light_image=img, dark_image=img, size=(tw, th))
-        except Exception as e:
-            logger.warning(f"Ошибка загрузки фона: {e}")
-            return None
-
     def _create_ui(self):
-        self.configure(fg_color=PALETTE["bg"])
-        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
+        P = PALETTE
+        self.configure(fg_color=P["card"])
+        art = compose_auth_art(360, 460)
+        self._art = ctk.CTkImage(light_image=art, dark_image=art, size=(360, 460))
+        ctk.CTkLabel(self, text="", image=self._art).place(x=0, y=0)
         
-        # Фон fon.webp (если файл лежит рядом с программой)
-        self.bg_image = self._load_background()
-        if self.bg_image:
-            bg_label = ctk.CTkLabel(self, text="", image=self.bg_image)
-            bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+        form = ctk.CTkFrame(self, fg_color="transparent")
+        form.place(x=360, y=0, relheight=1.0, width=420)
+        pad = 44
+        ctk.CTkLabel(form, text="Активация", font=F(24, "bold"), text_color=P["text"]).pack(anchor="w", padx=pad, pady=(58, 6))
+        ctk.CTkLabel(form, text="Введите лицензионный ключ, чтобы открыть\nполную версию программы.",
+                     font=F(13), justify="left", text_color=P["text_dim"]).pack(anchor="w", padx=pad)
         
-        # Центральная карточка
-        card = ctk.CTkFrame(self, corner_radius=20, fg_color=PALETTE["card"],
-                            border_width=1, border_color=PALETTE["border"])
-        card.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.86, relheight=0.88)
-        
-        # Логотип
-        self._logo = load_logo(72)
-        ctk.CTkLabel(card, text="" if self._logo else "PG", image=self._logo,
-                     font=F(26, "bold"), text_color=PALETTE["gold"]).pack(pady=(30, 12))
-        
-        ctk.CTkLabel(card, text="PHOTO GRABBER", font=F(26, "bold"),
-                    text_color=PALETTE["text"]).pack()
-        ctk.CTkLabel(card, text=f"PRO AI  ·  версия {VERSION}", font=F(12),
-                    text_color=PALETTE["gold"]).pack(pady=(0, 26))
-        
-        # Поле ключа
-        inp = ctk.CTkFrame(card, fg_color="transparent")
-        inp.pack(fill="x", padx=40)
-        ctk.CTkLabel(inp, text="Лицензионный ключ", font=F(12),
-                    text_color=PALETTE["text_dim"]).pack(anchor="w", pady=(0, 5))
+        ctk.CTkLabel(form, text="ЛИЦЕНЗИОННЫЙ КЛЮЧ", font=F(10, "bold"),
+                     text_color=P["text_faint"]).pack(anchor="w", padx=pad, pady=(30, 6))
         self.key_entry = ctk.CTkEntry(
-            inp, height=52, justify="center", corner_radius=12,
-            font=ctk.CTkFont(family="Consolas", size=18, weight="bold"),
+            form, height=48, corner_radius=10, border_width=1,
+            font=ctk.CTkFont(family="Consolas", size=16),
             placeholder_text="XXXX-XXXX-XXXX-XXXX",
-            border_width=1, border_color=PALETTE["border"],
-            fg_color=PALETTE["card_inner"], text_color=PALETTE["text"],
-            placeholder_text_color=PALETTE["text_dim"]
-        )
-        self.key_entry.pack(fill="x")
-        self.key_entry.bind("<FocusIn>",  lambda e: self.key_entry.configure(border_color=PALETTE["gold"]))
-        self.key_entry.bind("<FocusOut>", lambda e: self.key_entry.configure(border_color=PALETTE["border"]))
+            border_color=P["border"], fg_color=P["card_inner"], text_color=P["text"],
+            placeholder_text_color=P["text_faint"])
+        self.key_entry.pack(fill="x", padx=pad)
+        self.key_entry.bind("<FocusIn>",  lambda e: self.key_entry.configure(border_color=P["gold_dim"]))
+        self.key_entry.bind("<FocusOut>", lambda e: self.key_entry.configure(border_color=P["border"]))
         self.key_entry.bind("<Return>", lambda e: self._activate())
         Keyboard.setup(self.key_entry)
         
-        self.error_label = ctk.CTkLabel(card, text="", font=F(12), text_color=PALETTE["danger"])
-        self.error_label.pack(pady=(10, 0))
-        
-        # Кнопки
-        btns = ctk.CTkFrame(card, fg_color="transparent")
-        btns.pack(fill="x", padx=40, pady=(14, 30), side="bottom")
+        self.error_label = ctk.CTkLabel(form, text="", font=F(12), height=18, text_color=P["danger"], anchor="w")
+        self.error_label.pack(fill="x", padx=pad, pady=(8, 0))
         
         self.activate_btn = ctk.CTkButton(
-            btns, text="АКТИВИРОВАТЬ", font=F(14, "bold"),
-            height=52, corner_radius=12,
-            fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"],
-            text_color="#14161C", command=self._activate
-        )
-        self.activate_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        
+            form, text="Активировать", font=F(14, "bold"), height=46, corner_radius=10,
+            fg_color=P["gold"], hover_color=P["gold_hover"], text_color=P["on_gold"],
+            text_color_disabled="#6B5F45", command=self._activate)
+        self.activate_btn.pack(fill="x", padx=pad, pady=(10, 10))
         self.demo_btn = ctk.CTkButton(
-            btns, text="Демо-режим", font=F(13),
-            height=52, corner_radius=12,
-            fg_color="transparent", border_width=1, border_color=PALETTE["border"],
-            hover_color=PALETTE["card_inner"], text_color=PALETTE["text"],
-            command=self._start_demo
-        )
-        self.demo_btn.pack(side="right", fill="x", expand=True, padx=(8, 0))
+            form, text="Попробовать демо-режим", font=F(13), height=42, corner_radius=10,
+            fg_color="transparent", border_width=1, border_color=P["border"],
+            hover_color=P["card_inner"], text_color=P["text"], command=self._start_demo)
+        self.demo_btn.pack(fill="x", padx=pad)
+        ctk.CTkLabel(form, text=f"Версия {VERSION}", font=F(11),
+                     text_color=P["text_faint"]).pack(side="bottom", anchor="w", padx=pad, pady=(0, 22))
         
         self.after(100, lambda: self.key_entry.focus())
-
+    
     def _activate(self):
         key = self.key_entry.get().strip()
         if not key:
-            self.error_label.configure(text="⚠️ Введите ключ!", text_color="#EF4444")
+            self.error_label.configure(text="Введите ключ", text_color=PALETTE["danger"])
             return
         
         if not keyauthapp.initialized:
             # Фоновая инициализация могла ещё не завершиться — пробуем сейчас
-            self.error_label.configure(text="⏳ Подключение к серверу...", text_color=PALETTE["gold"])
+            self.error_label.configure(text="Подключение к серверу…", text_color=PALETTE["gold"])
             self.update()
             keyauthapp.init()
             if not keyauthapp.initialized:
-                self.error_label.configure(text="⚠️ Сервис недоступен. Проверьте интернет", text_color="#F59E0B")
+                self.error_label.configure(text="Сервис недоступен. Проверьте интернет", text_color=PALETTE["warn"])
                 return
         
-        self.activate_btn.configure(state="disabled", text="⏳")
+        self.activate_btn.configure(state="disabled", text="Проверяю…")
         self.update()
         
         success, message = keyauthapp.license(key)
         
         if success:
-            self.error_label.configure(text=f"✅ {message}", text_color="#10B981")
+            self.error_label.configure(text=str(message), text_color=PALETTE["success"])
             self.result = "licensed"
             self.after(1000, self.destroy)
         else:
-            self.error_label.configure(text=f"❌ {message}", text_color="#EF4444")
+            self.error_label.configure(text=str(message), text_color=PALETTE["danger"])
             self.activate_btn.configure(state="normal", text="Активировать")
 
     def _start_demo(self):
@@ -5405,7 +5376,8 @@ class App(ctk.CTk):
             row = ctk.CTkFrame(side, fg_color="transparent")
             row.pack(fill="x", padx=22, pady=(18, 8))
             ctk.CTkLabel(row, text=title, font=F(10, "bold"), text_color=P["gold"], height=14).pack(side="left")
-            ctk.CTkFrame(row, height=1, fg_color=P["border"]).pack(side="left", fill="x", expand=True, padx=(10, 0))
+            ctk.CTkFrame(row, height=1, width=10, corner_radius=0,
+                         fg_color=P["border"]).pack(side="left", fill="x", expand=True, padx=(10, 0))
             return row
         
         def check(text, var, tip, pady=5):
