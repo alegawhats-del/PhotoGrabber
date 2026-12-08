@@ -3,6 +3,8 @@
 Программа для Windows: скачивает фотографии и данные автомобиля из объявлений
 AutoScout24, Otomoto, Mobile.de, Autoplius и Openlane. Встроенный ИИ оставляет только фото автомобиля.
 
+![Главное окно](docs/screenshot.png)
+
 ## Установка
 
 Откройте [последний релиз](https://github.com/alegawhats-del/PhotoGrabber/releases/latest) и скачайте установщик:

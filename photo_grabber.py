@@ -195,7 +195,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.1.3"
+VERSION = "4.2.0"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -5515,7 +5515,7 @@ class App(ctk.CTk):
         ba.pack(side="right")
         add_tip(ba, "Добавить строку для ещё одной ссылки")
         
-        self.url_list = URLList(url_card, height=56 if self._compact else 190)
+        self.url_list = URLList(url_card, height=46 if self._compact else 190)
         self.url_list.pack(fill="x", padx=12, pady=(0, 12))
         
         self.stats_widget = StatsWidget(main)
@@ -5695,7 +5695,7 @@ class App(ctk.CTk):
     def _show_about(self):
         """Окно «О программе»"""
         P = PALETTE
-        dlg = Dialog(self, "О программе", 520, 440)
+        dlg = Dialog(self, "О программе", 520, 500)
         dlg._logo = load_logo(64)
         ctk.CTkLabel(dlg.card, text="" if dlg._logo else "PG", image=dlg._logo, font=F(22, "bold"),
                      text_color=P["gold"]).pack(pady=(26, 10))
