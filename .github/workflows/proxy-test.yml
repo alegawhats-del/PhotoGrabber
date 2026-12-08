@@ -1,0 +1,32 @@
+name: proxy-test
+
+# Real browser through the program's proxy bridge and an upstream proxy with a password.
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/proxy_test.py
+      - .github/workflows/proxy-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run
+        shell: pwsh
+        run: |
+          Set-Content -Path _edition.py -Value 'EDITION = "free"' -Encoding ascii
+          python tools/proxy_test.py

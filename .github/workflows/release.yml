@@ -12,6 +12,7 @@ on:
       - .github/workflows/live-test.yml
       - .github/workflows/eval-collect.yml
       - .github/workflows/ui-preview.yml
+      - .github/workflows/proxy-test.yml
       - tools/**
   workflow_dispatch:
 
