@@ -4229,7 +4229,7 @@ _icon_cache: Dict[Tuple[str, int, str], Any] = {}
 GLYPH = {
     "add": 0xE710, "import": 0xE8E5, "delete": 0xE74D, "edit": 0xE70F, "folder": 0xE838,
     "refresh": 0xE72C, "play": 0xE768, "stop": 0xE71A, "info": 0xE946, "report": 0xE9D9,
-    "close": 0xE711, "download": 0xE896, "update": 0xE74A,
+    "close": 0xE711, "download": 0xE896, "update": 0xE74A, "help": 0xE897,
 }
 
 
@@ -5564,7 +5564,7 @@ class App(ctk.CTk):
         
         self.start_btn = ctk.CTkButton(ctrl, text="Скачать фото", font=F(14, "bold"),
                                        image=icon("play", 14, P["on_gold"]), compound="left",
-                                       height=46, width=196, corner_radius=10,
+                                       height=46, width=180, corner_radius=10,
                                        fg_color=P["gold"], hover_color=P["gold_hover"],
                                        text_color=P["on_gold"], text_color_disabled="#6B5F45",
                                        command=self.start)
@@ -5579,12 +5579,27 @@ class App(ctk.CTk):
         self.stop_btn.pack(side="left", padx=(0, 10))
         add_tip(self.stop_btn, "Прервать — уже скачанные фото останутся")
         
-        babout = line_button(ctrl, "О программе", self._show_about, "info", width=132, height=46, corner_radius=10)
+        babout = line_button(ctrl, "" if icon("info") else "i", self._show_about, "info", width=46, height=46,
+                             corner_radius=10)
         babout.pack(side="right", padx=(10, 0))
+        add_tip(babout, "О программе")
+        bguide = line_button(ctrl, "Инструкция", self.open_guide, "help", width=124, height=46, corner_radius=10)
+        bguide.pack(side="right", padx=(10, 0))
+        add_tip(bguide, "Как пользоваться программой, с картинками. Клавиша F1")
+        self.bind("<F1>", lambda e: self.open_guide())
         bfo = ghost_button(ctrl, "Папка с фото", self._open_folder, "folder", width=140, height=46,
                            corner_radius=10, accent=True)
         bfo.pack(side="right")
         add_tip(bfo, "Открыть папку с фото")
+    
+    def open_guide(self):
+        """Инструкция с картинками открывается в браузере"""
+        path = find_resource("guide/index.html")
+        if not path.exists():
+            messagebox.showwarning("Инструкция", "Файл инструкции не найден. Переустановите программу.", parent=self)
+            return
+        import webbrowser
+        webbrowser.open(path.resolve().as_uri())
     
     def set_progress(self, value: float):
         """Пустая полоса не должна показывать золотой огрызок слева"""
@@ -6114,6 +6129,23 @@ def run_selftest() -> int:
             for _ in range(6):
                 app.update()
                 time.sleep(0.1)
+        if arg("--shot-folder"):
+            dlg = FolderDialog(app, str(Path.home() / "Pictures" / "PhotoGrabber"), lambda path: None)
+            for _ in range(8):
+                app.update()
+                time.sleep(0.1)
+            grab(dlg, arg("--shot-folder"))
+            dlg.destroy()
+            app.update()
+        if arg("--shot-update"):
+            dlg = UpdateDialog(app, {"version": "4.3.0", "url": "", "date": "",
+                                     "notes": "Что нового в 4.3.0\n\n- Пример: здесь программа показывает, что изменилось в новой версии."})
+            for _ in range(8):
+                app.update()
+                time.sleep(0.1)
+            grab(dlg, arg("--shot-update"))
+            dlg.destroy()
+            app.update()
         if arg("--shot-about"):
             about = app._show_about()
             for _ in range(8):
@@ -6130,7 +6162,10 @@ def run_selftest() -> int:
             except Exception as e:
                 logger.warning(f"selftest: снимок окна не сделан: {e}")
         app.destroy()
-        out.write_text(f"OK {VERSION} {EDITION} ai=1 installed={int(INSTALLED)}", encoding="utf-8")
+        guide = int(find_resource("guide/index.html").exists())
+        if is_frozen() and not guide:
+            raise RuntimeError("в сборке нет инструкции guide/index.html")
+        out.write_text(f"OK {VERSION} {EDITION} ai=1 installed={int(INSTALLED)} guide={guide}", encoding="utf-8")
         return 0
     except Exception as e:
         out.write_text(f"FAIL {VERSION} {EDITION}: {e}\n{traceback.format_exc()}", encoding="utf-8")
