@@ -4317,6 +4317,10 @@ def compose_side_hero(w: int = 300, h: int = 176, k: int = 2) -> Image.Image:
             base = ImageChops.screen(base, layer)
     except Exception as e:
         logger.warning(f"side hero: {e}")
+    fade = np.zeros((H, W), np.uint8)
+    n = 34 * k
+    fade[-n:, :] = (np.linspace(0, 1, n) ** 1.4 * 255).astype(np.uint8)[:, None]
+    base = Image.composite(Image.new("RGB", (W, H), PALETTE["sidebar"]), base, Image.fromarray(fade, "L"))
     d = ImageDraw.Draw(base)
     title, sub = pil_font("semibold", 17 * k), pil_font("regular", 11 * k)
     if title is not None and sub is not None:
@@ -4610,7 +4614,7 @@ class NoBrowserDialog(Dialog):
                      text="Программа открывает объявления через Google Chrome или Microsoft Edge,\n"
                           "а на этом компьютере нет ни одного из них.\n\n"
                           "Установите Chrome — это бесплатно и занимает пару минут,\n"
-                          "потом снова нажмите «Запустить».").pack(anchor="w", padx=22)
+                          "потом снова нажмите «Скачать фото».").pack(anchor="w", padx=22)
         row = ctk.CTkFrame(self.card, fg_color="transparent")
         row.pack(fill="x", padx=22, pady=(6, 20), side="bottom")
         ctk.CTkButton(row, text="Закрыть", height=42, width=120, corner_radius=10, font=F(13),
@@ -4895,8 +4899,8 @@ class StatsWidget(ctk.CTkFrame):
             ctk.CTkLabel(cell, text=title.upper(), font=F(10, "bold"), height=14,
                          text_color=PALETTE["text_faint"]).pack()
             if i < len(tiles) - 1:
-                ctk.CTkFrame(self, width=1, height=1, corner_radius=0,
-                             fg_color=PALETTE["border"]).grid(row=0, column=col + 1, sticky="ns", pady=16)
+                tk.Frame(self, bg=PALETTE["border"], width=1, height=1, bd=0,
+                         highlightthickness=0).grid(row=0, column=col + 1, sticky="ns", pady=16)
     
     def update(self, s: DownloadStats):
         snap = s.snapshot()
@@ -5222,7 +5226,7 @@ class App(ctk.CTk):
             self.after(600, self._show_demo_limitations)
     
     def _show_welcome(self):
-        self.log("Вставьте ссылку на объявление и нажмите «Запустить».")
+        self.log("Вставьте ссылку на объявление и нажмите «Скачать фото».")
         kinds = [kind for kind, _ in find_browsers()]
         if "chrome" in kinds:
             self.log("🌐 Браузер: Google Chrome")
@@ -5325,7 +5329,7 @@ class App(ctk.CTk):
             logger.error(f"Ошибка установки иконки: {e}")
     
     def _load_ai(self):
-        self.log("🧠 Загрузка AI модели...")
+        self.log("Загружаю ИИ-модель…")
         if not MODELS_DIR.exists():
             self.log("❌ Папка models не найдена!")
             self.ai_status.configure(text="● нет модели", text_color=PALETTE["danger"])
@@ -5364,7 +5368,7 @@ class App(ctk.CTk):
             side = ctk.CTkFrame(side_box, corner_radius=0, fg_color="transparent")
         side.pack(fill="both", expand=True)
         # тонкая граница между панелью и рабочей областью
-        ctk.CTkFrame(self, width=1, corner_radius=0, fg_color=P["border"]).grid(row=0, column=0, sticky="nse")
+        tk.Frame(self, bg=P["border"], width=1, bd=0, highlightthickness=0).grid(row=0, column=0, sticky="nse")
         
         hero_w = 284 if self._compact else 300
         art = compose_side_hero(hero_w, 176)
@@ -5377,8 +5381,8 @@ class App(ctk.CTk):
             row = ctk.CTkFrame(side, fg_color="transparent")
             row.pack(fill="x", padx=22, pady=(18, 8))
             ctk.CTkLabel(row, text=title, font=F(10, "bold"), text_color=P["gold"], height=14).pack(side="left")
-            ctk.CTkFrame(row, height=1, width=10, corner_radius=0,
-                         fg_color=P["border"]).pack(side="left", fill="x", expand=True, padx=(10, 0))
+            tk.Frame(row, bg=P["border"], height=1, width=10, bd=0,
+                     highlightthickness=0).pack(side="left", fill="x", expand=True, padx=(10, 0))
             return row
         
         def check(text, var, tip, pady=5):
@@ -5535,6 +5539,7 @@ class App(ctk.CTk):
         self.progress = ctk.CTkProgressBar(log_card, height=4, corner_radius=2,
                                            progress_color=P["gold"], fg_color=INNER, border_width=0)
         self.progress.pack(fill="x", padx=18, pady=(0, 10))
+        self.progress.configure(progress_color=INNER)
         self.progress.set(0)
         
         self.log_box = ctk.CTkTextbox(log_card, corner_radius=10, wrap="word",
@@ -5579,6 +5584,11 @@ class App(ctk.CTk):
                            corner_radius=10, accent=True)
         bfo.pack(side="right")
         add_tip(bfo, "Открыть папку с фото")
+    
+    def set_progress(self, value: float):
+        """Пустая полоса не должна показывать золотой огрызок слева"""
+        self.progress.configure(progress_color=PALETTE["gold"] if value > 0.004 else PALETTE["card_inner"])
+        self.progress.set(value)
     
     def set_status(self, text: str):
         try:
@@ -5683,233 +5693,45 @@ class App(ctk.CTk):
         open_folder(str(f))
     
     def _show_about(self):
-        """Показывает окно с информацией о программе"""
-        about_window = ctk.CTkToplevel(self)
-        about_window.title(f"О программе - {APP_NAME}")
-        about_window.geometry("800x600")
-        about_window.resizable(False, False)
-        
-        # Центрирование окна
-        about_window.update_idletasks()
-        x = (about_window.winfo_screenwidth() // 2) - (800 // 2)
-        y = (about_window.winfo_screenheight() // 2) - (600 // 2)
-        about_window.geometry(f"800x600+{x}+{y}")
-        
-        # Заголовок
-        header = ctk.CTkFrame(about_window, fg_color=("gray85", "gray20"))
-        header.pack(fill="x", padx=0, pady=0)
-        
-        title_frame = ctk.CTkFrame(header, fg_color="transparent")
-        title_frame.pack(pady=20)
-        
-        ctk.CTkLabel(title_frame, text="📸", font=ctk.CTkFont(size=48)).pack()
-        ctk.CTkLabel(title_frame, text=f"{APP_NAME} v{VERSION}", 
-                    font=ctk.CTkFont(size=24, weight="bold")).pack()
-        ctk.CTkLabel(title_frame, text="Профессиональный загрузчик фотографий автомобилей",
-                    font=ctk.CTkFont(size=12), text_color=("gray50", "gray60")).pack(pady=(4, 0))
-        
-        # Основной контент
-        content = ctk.CTkScrollableFrame(about_window)
-        content.pack(fill="both", expand=True, padx=20, pady=20)
-        
-        info_text = f"""
-═══════════════════════════════════════════════════════════════════
+        """Окно «О программе»"""
+        P = PALETTE
+        dlg = Dialog(self, "О программе", 520, 440)
+        dlg._logo = load_logo(64)
+        ctk.CTkLabel(dlg.card, text="" if dlg._logo else "PG", image=dlg._logo, font=F(22, "bold"),
+                     text_color=P["gold"]).pack(pady=(26, 10))
+        ctk.CTkLabel(dlg.card, text="Photo Grabber PRO", font=F(20, "bold"), text_color=P["text"]).pack()
+        ctk.CTkLabel(dlg.card, text=f"Версия {VERSION}", font=F(12), text_color=P["gold"]).pack(pady=(2, 14))
+        ctk.CTkLabel(dlg.card, justify="center", font=F(13), text_color=P["text_dim"],
+                     text="Скачивает фотографии и данные автомобиля из объявлений.\n"
+                          "ИИ оставляет только фото автомобиля и убирает повторы.").pack()
+        ctk.CTkLabel(dlg.card, text="ПОДДЕРЖИВАЕМЫЕ САЙТЫ", font=F(10, "bold"),
+                     text_color=P["text_faint"]).pack(pady=(20, 4))
+        ctk.CTkLabel(dlg.card, text="AutoScout24  ·  Otomoto  ·  Mobile.de  ·  Autoplius  ·  Openlane",
+                     font=F(12), text_color=P["text"]).pack()
+        ctk.CTkLabel(dlg.card, text="НАСТРОЙКИ И ЖУРНАЛ", font=F(10, "bold"),
+                     text_color=P["text_faint"]).pack(pady=(16, 4))
+        ctk.CTkLabel(dlg.card, text=str(APP_DATA_DIR), font=F(11), text_color=P["text_dim"]).pack()
 
-🌐 ПОДДЕРЖИВАЕМЫЕ САЙТЫ
+        def close():
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
 
-• AutoScout24 (autoscout24.ru, autoscout24.com, autoscout24.de, autoscout24.pl)
-  - Полная поддержка всех региональных версий
-  - Извлечение всех данных об автомобиле
-  - Автоматическое извлечение технических характеристик
+        def updates():
+            close()
+            self.check_updates(manual=True)
+        row = ctk.CTkFrame(dlg.card, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=(6, 20), side="bottom")
+        line_button(row, "Проверить обновления", updates, "refresh", width=190, height=42,
+                    corner_radius=10).pack(side="left")
+        ctk.CTkButton(row, text="Закрыть", height=42, corner_radius=10, font=F(13, "bold"),
+                      fg_color=P["gold"], hover_color=P["gold_hover"], text_color=P["on_gold"],
+                      command=close).pack(side="right", fill="x", expand=True, padx=(12, 0))
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        return dlg
 
-• Otomoto.pl
-  - Крупнейшая польская автомобильная площадка
-  - Полная поддержка извлечения данных
-  - Автоматическая обработка галереи изображений
-
-• Mobile.de
-  - Ведущая немецкая автомобильная площадка
-  - Поддержка высококачественных изображений
-  - Извлечение полной информации об автомобиле
-
-═══════════════════════════════════════════════════════════════════
-
-🚀 ОСНОВНЫЕ ФУНКЦИИ
-
-📸 Автоматическая загрузка фотографий
-  Программа автоматически сканирует страницу объявления и загружает все 
-  доступные фотографии в высоком качестве. Поддерживается пакетная обработка
-  множества объявлений одновременно.
-
-🤖 AI-фильтрация изображений (ONNX CLIP)
-  Встроенная нейросеть автоматически классифицирует фотографии на:
-  • Экстерьер автомобиля - внешние фото кузова
-  • Интерьер - фото салона и внутренних элементов
-  • Нерелевантные фото - автоматически отсеиваются
-  
-  Вы можете настроить порог уверенности AI (30-90%) и выбрать какие типы
-  фото загружать: все, только экстерьер или только салон.
-
-📝 Извлечение информации об автомобиле
-  Автоматически извлекает и сохраняет в текстовый файл:
-  • Название и модель автомобиля
-  • Цену
-  • Технические характеристики (пробег, год, мощность, трансмиссия и т.д.)
-  • Историю автомобиля
-  • Комплектацию и опции
-  • Цвет кузова и обивки
-  • Описание от продавца
-  
-  Сохраняет два файла: краткую версию и полную с детальной информацией.
-
-🔍 Умная фильтрация
-  • Автоматическое удаление дубликатов по хешу изображения
-  • Фильтрация по размеру (минимум 300x200 пикселей)
-  • Фильтрация по соотношению сторон (0.5-3.0)
-  • Автоматическое удаление служебных изображений (иконки, лого, баннеры)
-  • Можно отключить фильтр размера для загрузки всех фото
-
-🌐 Поддержка прокси
-  Возможность использования прокси-серверов для обхода региональных 
-  ограничений или анонимности. Поддерживаемые форматы:
-  • HTTP: http://ip:port
-  • HTTPS: https://ip:port  
-  • SOCKS5: socks5://ip:port
-
-🖥️ Скрытый браузер
-  Работа в headless режиме - браузер работает в фоне без открытия окна.
-  Можно отключить для отладки и наблюдения за процессом.
-
-📂 Удобная организация файлов
-  Автоматическое создание папок по структуре:
-  Папка сохранения / Дата / Название автомобиля
-  
-  Например: Pictures/PhotoGrabber/2026-01-19/BMW_320i_2020
-
-⚡ Многопоточная загрузка
-  Настройка количества параллельных потоков загрузки (4-16).
-  Больше потоков = быстрее загрузка, но выше нагрузка на систему.
-
-💾 LRU-кэш
-  Умное кэширование загруженных изображений (256MB-2GB) позволяет
-  избежать повторной загрузки при обработке нескольких похожих объявлений.
-
-═══════════════════════════════════════════════════════════════════
-
-⚙️ ПАНЕЛЬ НАСТРОЕК
-
-📁 Папка для сохранения
-  Выберите куда сохранять загруженные фото. По умолчанию: Pictures/PhotoGrabber
-
-🖥️ Скрытый браузер
-  Включите для работы в фоновом режиме без отображения окна браузера.
-
-🌐 Прокси
-  Укажите прокси-сервер в формате http://ip:port для анонимности или
-  обхода блокировок. Поле опционально.
-
-🤖 AI фильтрация
-  • Включить AI - активирует нейросетевую фильтрацию
-  • Искать - выберите тип фото: any (все), exterior (экстерьер), interior (салон)
-  • Порог - уровень уверенности AI (выше = строже фильтр)
-
-⚡ Производительность
-  • Кэш - размер памяти для кэширования (256-2048 MB)
-  • Потоков - количество параллельных загрузок (4-16)
-
-📥 Без фильтра размера
-  Отключает проверку минимального размера и пропорций изображения.
-
-🎨 Тема
-  Выбор цветовой схемы: system (системная), dark (тёмная), light (светлая)
-
-═══════════════════════════════════════════════════════════════════
-
-🔗 РАБОТА СО ССЫЛКАМИ
-
-➕ Добавить - добавляет новое поле для ввода URL
-📄 Импорт - загружает список URL из текстового файла (по одной ссылке на строку)
-🗑️ Очистить все - удаляет все введённые ссылки
-
-Статусы обработки:
-⚪ - ожидание
-🔵 - обработка
-✅ - успешно
-❌ - ошибка
-
-═══════════════════════════════════════════════════════════════════
-
-📊 СТАТИСТИКА
-
-В реальном времени отображается:
-• 📸 Найдено - общее количество обнаруженных изображений
-• 💾 Сохранено - количество успешно сохранённых фото
-• 🚗 Экстерьер - фото внешнего вида автомобиля
-• 🪑 Салон - фото интерьера
-• 🔍 Отсеяно - количество отфильтрованных изображений
-• ⏱ Время - время выполнения текущей задачи
-
-═══════════════════════════════════════════════════════════════════
-
-🎯 СОВЕТЫ ПО ИСПОЛЬЗОВАНИЮ
-
-1. Для максимальной скорости:
-   - Увеличьте кэш до 1024-2048 MB
-   - Установите 12-16 потоков загрузки
-   - Отключите фильтрацию AI
-
-2. Для максимального качества:
-   - Включите AI фильтрацию
-   - Установите порог 60-70%
-   - Выберите нужный тип фото (экстерьер/интерьер)
-
-3. Для экономии трафика:
-   - Используйте меньший размер кэша
-   - Уменьшите количество потоков до 4-6
-   - Включите все фильтры
-
-4. При проблемах с доступом:
-   - Используйте прокси-сервер
-   - Уменьшите количество одновременных потоков
-   - Попробуйте отключить headless режим для отладки
-
-═══════════════════════════════════════════════════════════════════
-
-💻 СИСТЕМНЫЕ ТРЕБОВАНИЯ
-
-• Windows 10/11, macOS, Linux
-• Python 3.8 или новее (для версии с исходным кодом)
-• 4 GB RAM (рекомендуется 8 GB)
-• Интернет-соединение
-• Свободное место на диске для сохранения фото
-
-═══════════════════════════════════════════════════════════════════
-
-📜 ЛИЦЕНЗИЯ И АВТОРСКИЕ ПРАВА
-
-© 2024-2026 Photo Grabber PRO AI
-Все права защищены.
-
-Программа предоставляется "как есть" без каких-либо гарантий.
-Использование программы для загрузки изображений должно соответствовать
-правилам использования соответствующих веб-сайтов.
-
-═══════════════════════════════════════════════════════════════════
-"""
-        
-        text = ctk.CTkTextbox(content, font=ctk.CTkFont(family="Consolas", size=11),
-                             wrap="word", height=400)
-        text.pack(fill="both", expand=True)
-        text.insert("1.0", info_text)
-        text.configure(state="disabled")
-        
-        # Кнопка закрытия
-        btn_frame = ctk.CTkFrame(about_window, fg_color="transparent")
-        btn_frame.pack(pady=(0, 20))
-        ctk.CTkButton(btn_frame, text="Закрыть", width=120, height=35,
-                     command=about_window.destroy).pack()
-
-    
     def _theme(self, t: str):
         ctk.set_appearance_mode(t)
         self.config.theme = t
@@ -5943,7 +5765,7 @@ class App(ctk.CTk):
                 elif item[0] == "update":
                     self._on_update_info(item[1], item[2], item[3])
                 elif item[0] == "progress":
-                    self.progress.set(min(item[1] / max(item[2], 1), 1.0))
+                    self.set_progress(min(item[1] / max(item[2], 1), 1.0))
                 elif item[0] == "stats":
                     self.stats = item[1]
                     self.stats_widget.update(self.stats)
@@ -5956,7 +5778,7 @@ class App(ctk.CTk):
                 elif item[0] == "ai_loaded":
                     if item[1]:
                         self.ai_status.configure(text="● готов", text_color=PALETTE["success"])
-                        self.log("✅ AI модель загружена!")
+                        self.log("✅ ИИ-модель загружена")
                     else:
                         self.ai_status.configure(text="● ошибка", text_color=PALETTE["danger"])
                         self.log(f"❌ {clip_model.load_error}")
@@ -5996,7 +5818,7 @@ class App(ctk.CTk):
                 return
         self._save()
         self.stop_event.clear()
-        self.progress.set(0)
+        self.set_progress(0)
         self.stats = DownloadStats()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
@@ -6181,7 +6003,7 @@ class App(ctk.CTk):
     def _on_finished(self):
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
-        self.progress.set(1.0)
+        self.set_progress(1.0)
         total = getattr(self, "total_saved_session", 0)
         if total:
             self.set_status(f"✅ Готово! Скачано {total} фото — папка с ними открыта")
@@ -6275,7 +6097,7 @@ def run_selftest() -> int:
             for key, val in (("found", "38"), ("saved", "29"), ("exterior", "10"), ("interior", "19"),
                              ("filtered", "3"), ("time", "0:27")):
                 app.stats_widget.labels[key].configure(text=val)
-            app.progress.set(0.62)
+            app.set_progress(0.62)
             app.set_status("📥 Объявление 2 из 2 — скачиваю фото...")
             app.start_btn.configure(state="disabled")
             app.stop_btn.configure(state="normal")
@@ -6291,6 +6113,14 @@ def run_selftest() -> int:
             for _ in range(6):
                 app.update()
                 time.sleep(0.1)
+        if arg("--shot-about"):
+            about = app._show_about()
+            for _ in range(8):
+                app.update()
+                time.sleep(0.1)
+            grab(about, arg("--shot-about"))
+            about.destroy()
+            app.update()
         if shot:
             try:
                 from PIL import ImageGrab

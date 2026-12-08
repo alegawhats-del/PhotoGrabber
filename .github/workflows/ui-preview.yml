@@ -37,7 +37,7 @@ jobs:
           $s = (Resolve-Path shots).Path
           $report = Join-Path $env:TEMP "photograbber_selftest.txt"
           try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "1920x1080: $_" }
-          python photo_grabber.py --selftest --demo "--shot=$s\desktop.png" "--shot-splash=$s\splash.png" "--shot-auth=$s\auth.png"
+          python photo_grabber.py --selftest --demo "--shot=$s\desktop.png" "--shot-splash=$s\splash.png" "--shot-auth=$s\auth.png" "--shot-about=$s\about.png"
           Get-Content $report -Encoding UTF8
           try { Set-DisplayResolution -Width 1366 -Height 768 -Force } catch { Set-DisplayResolution -Width 1280 -Height 720 -Force }
           python photo_grabber.py --selftest --demo "--shot=$s\laptop.png"
