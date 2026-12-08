@@ -29,7 +29,8 @@ datas += [
     ("models/text_embeddings.npz", "models"),
     ("icon_luxury_car.ico", "."),
 ]
-for bg in ("fon.webp", "fon.png", "fon.jpg"):
+# artwork: splash/activation background, sidebar header, logo
+for bg in ("fon.webp", "fon.png", "fon.jpg", "side_hero.jpg", "logo.png"):
     if os.path.exists(bg):
         datas.append((bg, "."))
 

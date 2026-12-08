@@ -32,10 +32,11 @@ from queue import Queue, Empty
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Callable, Tuple, Set
+from typing import Optional, List, Dict, Callable, Tuple, Set, Any
 from threading import Thread, Event, Lock
 import requests
-from PIL import Image, ImageTk, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
+from PIL import (Image, ImageTk, ImageEnhance, ImageFilter, ImageOps, ImageChops, ImageDraw,
+                 ImageFont, UnidentifiedImageError)
 import numpy as np
 
 from selenium import webdriver
@@ -217,23 +218,27 @@ INSTALLED = (APP_DIR / "installed.flag").exists()
 
 # ═══ ПРЕМИАЛЬНАЯ ПАЛИТРА (графит + золото) ═══
 PALETTE = {
-    "bg":            "#0B0D12",   # фон окна
-    "sidebar":       "#12151C",   # боковая панель
-    "card":          "#171B24",   # карточки
-    "card_inner":    "#1E2330",   # вложенные поля
-    "border":        "#262C3A",
-    "gold":          "#D4AF37",   # главный акцент
-    "gold_hover":    "#C19F2E",
-    "gold_dim":      "#8A7223",
-    "text":          "#F2F4F8",
-    "text_dim":      "#8B93A7",
-    "success":       "#2FBF71",
-    "success_hover": "#27A863",
-    "danger":        "#E5484D",
-    "danger_hover":  "#CB3A3F",
-    "info":          "#4C8DFF",
-    "log_bg":        "#0E1117",
-    "log_text":      "#C9D1E1",
+    "bg":            "#0F1115",   # фон окна
+    "sidebar":       "#0B0C10",   # боковая панель — почти чёрная, в тон студийным кадрам
+    "card":          "#15181E",   # карточки
+    "card_inner":    "#1C2028",   # поля и вторичные кнопки
+    "border":        "#262A33",
+    "hover":         "#2A2F3A",
+    "gold":          "#D8B56A",   # единственный акцент: шампань-золото
+    "gold_hover":    "#E6C988",
+    "gold_dim":      "#6F5E36",
+    "on_gold":       "#17140C",   # текст на золотой кнопке
+    "text":          "#ECEEF2",
+    "text_dim":      "#8A8F9C",
+    "text_faint":    "#5B606C",
+    "success":       "#4CC38A",
+    "success_hover": "#3FAE79",
+    "warn":          "#E2A84B",
+    "danger":        "#E5605F",
+    "danger_hover":  "#3A1B1E",
+    "info":          "#7FA7E8",
+    "log_bg":        "#0C0D11",
+    "log_text":      "#C5CAD6",
 }
 
 # Домены CDN с фотографиями объявлений — для каждого сайта скачиваем ТОЛЬКО с них,
@@ -4208,8 +4213,66 @@ except ImportError:
 # ЗАСТАВКА (фон fon.webp) — показывается при запуске любой версии
 # ═══════════════════════════════════════════════════════════════
 
-def load_background_image(size=(560, 380)):
-    """Ищет fon.webp / fon.png / fon.jpg рядом с программой или внутри сборки"""
+UI_FONT = "Segoe UI"
+_FONT_FILES = {
+    "light":    ("segoeuil.ttf", "Inter-Light.otf", "DejaVuSans.ttf"),
+    "regular":  ("segoeui.ttf", "Inter-Regular.otf", "DejaVuSans.ttf"),
+    "semibold": ("seguisb.ttf", "Inter-SemiBold.otf", "DejaVuSans-Bold.ttf"),
+    "bold":     ("segoeuib.ttf", "Inter-Bold.otf", "DejaVuSans-Bold.ttf"),
+    # значки Windows: Fluent на Windows 11, MDL2 на Windows 10
+    "icons":    ("SegoeIcons.ttf", "segmdl2.ttf"),
+}
+_font_cache: Dict[Tuple[str, int], Any] = {}
+_icon_cache: Dict[Tuple[str, int, str], Any] = {}
+
+# Кодовые точки значков (одинаковые в Segoe Fluent Icons и Segoe MDL2 Assets)
+GLYPH = {
+    "add": 0xE710, "import": 0xE8E5, "delete": 0xE74D, "edit": 0xE70F, "folder": 0xE838,
+    "refresh": 0xE72C, "play": 0xE768, "stop": 0xE71A, "info": 0xE946, "report": 0xE9D9,
+    "close": 0xE711, "download": 0xE896, "update": 0xE74A,
+}
+
+
+def pil_font(kind: str, size: int):
+    """Шрифт для надписей и значков, которые рисуются картинкой. None, если файла шрифта нет."""
+    key = (kind, size)
+    if key not in _font_cache:
+        font = None
+        for name in _FONT_FILES[kind]:
+            try:
+                font = ImageFont.truetype(name, size)
+                break
+            except Exception:
+                continue
+        _font_cache[key] = font
+    return _font_cache[key]
+
+
+def icon(name: str, size: int = 16, color: str = "#ECEEF2"):
+    """Значок из системного шрифта Windows как картинка для кнопки. Без шрифта — None, кнопка остаётся с текстом."""
+    key = (name, size, color)
+    if key not in _icon_cache:
+        img = None
+        font = pil_font("icons", size * 3)
+        if font is not None:
+            canvas = Image.new("RGBA", (size * 3, size * 3), (0, 0, 0, 0))
+            ImageDraw.Draw(canvas).text((size * 1.5, size * 1.5), chr(GLYPH[name]), font=font, fill=color, anchor="mm")
+            img = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=(size, size))
+        _icon_cache[key] = img
+    return _icon_cache[key]
+
+
+def draw_tracked(draw, xy, text: str, font, fill, tracking: float = 0.0) -> float:
+    """Текст с разрядкой между буквами. Возвращает координату x конца строки."""
+    x, y = xy
+    for ch in text:
+        draw.text((x, y), ch, font=font, fill=fill)
+        x += draw.textlength(ch, font=font) + tracking
+    return x - tracking
+
+
+def load_background_image(size=(640, 360)):
+    """Фон заставки и окна активации: fon.webp / fon.png / fon.jpg рядом с программой или внутри сборки"""
     try:
         for ext in (".webp", ".png", ".jpg", ".jpeg", ".bmp"):
             path = find_resource(f"fon{ext}")
@@ -4219,54 +4282,138 @@ def load_background_image(size=(560, 380)):
                 ratio = max(tw / img.width, th / img.height)
                 img = img.resize((int(img.width * ratio) + 1, int(img.height * ratio) + 1), Image.LANCZOS)
                 l, t = (img.width - tw) // 2, (img.height - th) // 2
-                img = img.crop((l, t, l + tw, t + th))
-                logger.info(f"Фон загружен: {path.name}")
-                return img
+                return img.crop((l, t, l + tw, t + th))
         logger.info("Фон fon.webp не найден")
     except Exception as e:
         logger.warning(f"Ошибка загрузки фона: {e}")
     return None
 
 
+def load_logo(size: int):
+    try:
+        path = find_resource("logo.png")
+        if path.exists():
+            img = Image.open(str(path)).convert("RGBA")
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+    except Exception as e:
+        logger.warning(f"logo: {e}")
+    return None
+
+
+def compose_side_hero(w: int = 300, h: int = 176, k: int = 2) -> Image.Image:
+    """Шапка боковой панели: название программы поверх студийного кадра.
+    Кадр накладывается режимом «экран», поэтому его чёрный фон растворяется в цвете панели."""
+    W, H = w * k, h * k
+    base = Image.new("RGB", (W, H), PALETTE["sidebar"])
+    try:
+        path = find_resource("side_hero.jpg")
+        if path.exists():
+            car = Image.open(str(path)).convert("RGB")
+            cw = int(W * 1.03)
+            ch = int(car.height * cw / car.width)
+            car = car.resize((cw, ch), Image.LANCZOS)
+            layer = Image.new("RGB", (W, H), (0, 0, 0))
+            layer.paste(car, (int(W * 0.98 - 0.97 * cw), H - ch + 14 * k))
+            base = ImageChops.screen(base, layer)
+    except Exception as e:
+        logger.warning(f"side hero: {e}")
+    d = ImageDraw.Draw(base)
+    title, sub = pil_font("semibold", 17 * k), pil_font("regular", 11 * k)
+    if title is not None and sub is not None:
+        draw_tracked(d, (22 * k, 24 * k), "PHOTO GRABBER", title, PALETTE["text"], tracking=2.4 * k)
+        x = draw_tracked(d, (22 * k, 51 * k), "PRO", sub, PALETTE["gold"], tracking=2.2 * k)
+        d.text((x + 10 * k, 51 * k), f"v{VERSION}", font=sub, fill=PALETTE["text_dim"])
+    return base
+
+
+def compose_splash(w: int = 640, h: int = 360, k: int = 2) -> Image.Image:
+    """Заставка: студийный кадр справа, название слева"""
+    W, H = w * k, h * k
+    bg = load_background_image((W, H))
+    base = bg if bg is not None else Image.new("RGB", (W, H), PALETTE["sidebar"])
+    # затемнение слева под текст
+    ramp = np.clip(1.0 - np.arange(W, dtype=np.float32) / (W * 0.46), 0.0, 1.0) ** 0.8 * 235
+    shade = Image.fromarray(np.tile(ramp.astype(np.uint8), (H, 1)), "L")
+    base = Image.composite(Image.new("RGB", (W, H), "#07080A"), base, shade)
+    d = ImageDraw.Draw(base)
+    title, sub, small = pil_font("semibold", 25 * k), pil_font("regular", 13 * k), pil_font("regular", 11 * k)
+    if title is not None:
+        x0 = 44 * k
+        draw_tracked(d, (x0, 132 * k), "PHOTO GRABBER", title, "#FFFFFF", tracking=3.2 * k)
+        x = draw_tracked(d, (x0, 174 * k), "PRO", sub, PALETTE["gold"], tracking=3 * k)
+        d.text((x + 12 * k, 174 * k), "фото автомобилей из объявлений", font=sub, fill="#B9BECA")
+        d.line([(x0, 212 * k), (x0 + 44 * k, 212 * k)], fill=PALETTE["gold"], width=max(1, k))
+        d.text((x0, H - 40 * k), f"Версия {VERSION}", font=small, fill="#7E8492")
+    return base
+
+
 class SplashScreen(ctk.CTkToplevel):
-    """Красивая заставка с фоновой картинкой на 2 секунды"""
+    """Заставка на пару секунд при запуске"""
     def __init__(self, master=None, duration=2000):
         super().__init__(master)
-        W, H = 560, 380
+        W, H = 640, 360
         self.overrideredirect(True)
-        x = (self.winfo_screenwidth() - W) // 2
-        y = (self.winfo_screenheight() - H) // 2
-        self.geometry(f"{W}x{H}+{x}+{y}")
-        self.configure(fg_color=PALETTE["bg"])
+        try:
+            scale = float(self._get_window_scaling())
+        except Exception:
+            scale = 1.0
+        x = int((self.winfo_screenwidth() - W * scale) / 2)
+        y = int((self.winfo_screenheight() - H * scale) / 2)
+        self.geometry(f"{W}x{H}+{max(x, 0)}+{max(y, 0)}")
+        self.configure(fg_color=PALETTE["sidebar"])
         try:
             self.attributes("-topmost", True)
         except Exception:
             pass
-
-        bg = load_background_image((W, H))
-        if bg is not None:
-            from PIL import ImageEnhance
-            bg = ImageEnhance.Brightness(bg).enhance(0.55)  # притемняем под текст
-            self._img = ctk.CTkImage(light_image=bg, dark_image=bg, size=(W, H))
-            ctk.CTkLabel(self, text="", image=self._img).place(x=0, y=0)
-
-        ctk.CTkLabel(self, text="PHOTO GRABBER",
-                     font=ctk.CTkFont(family="Segoe UI", size=32, weight="bold"),
-                     text_color="#FFFFFF", fg_color="transparent").place(relx=0.5, rely=0.42, anchor="center")
-        ctk.CTkLabel(self, text=f"PRO AI   ·   v{VERSION}",
-                     font=ctk.CTkFont(family="Segoe UI", size=14),
-                     text_color=PALETTE["gold"], fg_color="transparent").place(relx=0.5, rely=0.53, anchor="center")
-        ctk.CTkLabel(self, text="Загрузка...",
-                     font=ctk.CTkFont(family="Segoe UI", size=11),
-                     text_color="#D8DCE6", fg_color="transparent").place(relx=0.5, rely=0.88, anchor="center")
-
+        art = compose_splash(W, H)
+        self._img = ctk.CTkImage(light_image=art, dark_image=art, size=(W, H))
+        ctk.CTkLabel(self, text="", image=self._img).place(x=0, y=0)
+        self.bar = ctk.CTkProgressBar(self, height=3, corner_radius=0, mode="indeterminate",
+                                      progress_color=PALETTE["gold"], fg_color="#15171C", border_width=0)
+        self.bar.place(x=0, rely=1.0, relwidth=1.0, anchor="sw")
+        self.bar.start()
         self.after(duration, self._close)
 
     def _close(self):
         try:
+            self.bar.stop()
             self.destroy()
         except Exception:
             pass
+
+
+def tint_title_bar(window, color: str = None) -> None:
+    """Windows 11: заголовок окна в цвет программы. На Windows 10 вызов тихо ничего не делает."""
+    if sys.platform != "win32":
+        return
+    try:
+        c = (color or PALETTE["bg"]).lstrip("#")
+        colorref = ctypes.c_int(int(c[4:6] + c[2:4] + c[0:2], 16))   # 0x00BBGGRR
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        for attr in (35, 34):   # DWMWA_CAPTION_COLOR, DWMWA_BORDER_COLOR
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(colorref), 4)
+    except Exception:
+        pass
+
+
+_MARK_RE = re.compile("^[\\s←-⇿⌀-⏿■-➿⬀-⯿️‍\U0001F000-\U0001FAFF]+")
+
+
+def strip_marks(text: str) -> str:
+    """Убирает значок-эмодзи в начале строки: в интерфейсе состояние показывает цвет, а не эмодзи"""
+    indent = len(text) - len(text.lstrip(" "))
+    rest = _MARK_RE.sub("", text)
+    return " " * indent + rest if rest else text
+
+
+def mark_kind(text: str) -> str:
+    t = text.lstrip()
+    for marks, kind in ((("✅", "🏁", "🟢"), "ok"), (("❌",), "err"),
+                        (("⚠", "🛑", "🧩", "🛡", "⏱"), "warn"), (("💾", "🔁", "📄", "🧾"), "save"),
+                        (("🚫", "♻", "↘"), "dim")):
+        if t.startswith(marks):
+            return kind
+    return "info"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -4655,45 +4802,72 @@ class Keyboard:
 # GUI
 # ═══════════════════════════════════════════════════════════════
 
+def F(size: int, weight: str = "normal"):
+    return ctk.CTkFont(family=UI_FONT, size=size, weight=weight)
+
+
+def ghost_button(master, text, command, icon_name=None, width=110, height=32, accent=False, **kw):
+    """Вторичная кнопка: тёмная, со значком"""
+    color = PALETTE["gold"] if accent else PALETTE["text"]
+    opts = dict(text=text, command=command, width=width, height=height, corner_radius=8, font=F(12),
+                fg_color=PALETTE["card_inner"], hover_color=PALETTE["hover"], text_color=color,
+                image=icon(icon_name, 14, color) if icon_name else None, compound="left")
+    opts.update(kw)
+    return ctk.CTkButton(master, **opts)
+
+
+def line_button(master, text, command, icon_name=None, width=110, height=32, **kw):
+    """Третичная кнопка: только тонкая рамка"""
+    opts = dict(text=text, command=command, width=width, height=height, corner_radius=8, font=F(12),
+                fg_color="transparent", border_width=1, border_color=PALETTE["border"],
+                hover_color=PALETTE["card_inner"], text_color=PALETTE["text_dim"],
+                image=icon(icon_name, 14, PALETTE["text_dim"]) if icon_name else None, compound="left")
+    opts.update(kw)
+    return ctk.CTkButton(master, **opts)
+
+
 class Card(ctk.CTkFrame):
     def __init__(self, master, title="", **kw):
         kw.setdefault("fg_color", PALETTE["card"])
         kw.setdefault("border_width", 1)
         kw.setdefault("border_color", PALETTE["border"])
-        super().__init__(master, corner_radius=16, **kw)
+        super().__init__(master, corner_radius=14, **kw)
+        self.head = None
         if title:
-            head = ctk.CTkFrame(self, fg_color="transparent")
-            head.pack(fill="x", padx=18, pady=(14, 10))
-            # золотой маркер слева от заголовка
-            ctk.CTkFrame(head, width=4, height=18, corner_radius=2,
-                         fg_color=PALETTE["gold"]).pack(side="left", padx=(0, 10))
-            ctk.CTkLabel(head, text=title, font=ctk.CTkFont(size=14, weight="bold"),
-                        text_color=PALETTE["text"], anchor="w").pack(side="left", fill="x")
+            self.head = ctk.CTkFrame(self, fg_color="transparent")
+            self.head.pack(fill="x", padx=18, pady=(14, 10))
+            ctk.CTkLabel(self.head, text=title.upper(), font=F(11, "bold"),
+                         text_color=PALETTE["text_dim"], anchor="w").pack(side="left")
 
 
 class StatsWidget(ctk.CTkFrame):
+    """Одна полоса с шестью показателями. Акцент только на главном числе — «Сохранено»."""
     def __init__(self, master, **kw):
-        kw.setdefault("fg_color", "transparent")
-        super().__init__(master, corner_radius=0, **kw)
+        kw.setdefault("fg_color", PALETTE["card"])
+        kw.setdefault("border_width", 1)
+        kw.setdefault("border_color", PALETTE["border"])
+        super().__init__(master, corner_radius=14, **kw)
         self.labels = {}
         tiles = [
-            ("found",    "НАЙДЕНО",   "0",    PALETTE["text"]),
-            ("saved",    "СОХРАНЕНО", "0",    PALETTE["gold"]),
-            ("exterior", "ЭКСТЕРЬЕР", "0",    PALETTE["info"]),
-            ("interior", "САЛОН",     "0",    PALETTE["info"]),
-            ("filtered", "ОТСЕЯНО",   "0",    PALETTE["text_dim"]),
-            ("time",     "ВРЕМЯ",     "0:00", PALETTE["success"]),
+            ("found",    "Найдено",   "0",    PALETTE["text"]),
+            ("saved",    "Сохранено", "0",    PALETTE["gold"]),
+            ("exterior", "Экстерьер", "0",    PALETTE["text"]),
+            ("interior", "Салон",     "0",    PALETTE["text"]),
+            ("filtered", "Отсеяно",   "0",    PALETTE["text_dim"]),
+            ("time",     "Время",     "0:00", PALETTE["text"]),
         ]
         for i, (key, title, val, color) in enumerate(tiles):
-            self.grid_columnconfigure(i, weight=1, uniform="stat")
-            tile = ctk.CTkFrame(self, corner_radius=14, fg_color=PALETTE["card"],
-                                border_width=1, border_color=PALETTE["border"])
-            tile.grid(row=0, column=i, padx=(0 if i == 0 else 8, 0), sticky="nsew")
-            self.labels[key] = ctk.CTkLabel(tile, text=val, text_color=color,
-                                            font=ctk.CTkFont(size=22, weight="bold"))
-            self.labels[key].pack(pady=(14, 0))
-            ctk.CTkLabel(tile, text=title, font=ctk.CTkFont(size=10, weight="bold"),
-                        text_color=PALETTE["text_dim"]).pack(pady=(0, 12))
+            col = i * 2
+            self.grid_columnconfigure(col, weight=1, uniform="stat")
+            cell = ctk.CTkFrame(self, fg_color="transparent")
+            cell.grid(row=0, column=col, sticky="nsew", pady=12)
+            self.labels[key] = ctk.CTkLabel(cell, text=val, text_color=color, height=30,
+                                            font=ctk.CTkFont(family="Segoe UI Semilight", size=25))
+            self.labels[key].pack()
+            ctk.CTkLabel(cell, text=title.upper(), font=F(10, "bold"), height=14,
+                         text_color=PALETTE["text_faint"]).pack()
+            if i < len(tiles) - 1:
+                ctk.CTkFrame(self, width=1, fg_color=PALETTE["border"]).grid(row=0, column=col + 1, sticky="ns", pady=16)
     
     def update(self, s: DownloadStats):
         snap = s.snapshot()
@@ -4706,8 +4880,13 @@ class StatsWidget(ctk.CTkFrame):
 
 
 class URLList(ctk.CTkScrollableFrame):
+    DOT = {"empty": "border", "valid": "success", "invalid": "danger",
+           "pending": "border", "running": "gold", "success": "success", "error": "danger"}
+
     def __init__(self, master, **kw):
         kw.setdefault("fg_color", "transparent")
+        kw.setdefault("scrollbar_button_color", PALETTE["border"])
+        kw.setdefault("scrollbar_button_hover_color", PALETTE["gold_dim"])
         super().__init__(master, corner_radius=10, **kw)
         try:
             # полоса прокрутки по умолчанию 200 px и не даёт списку стать ниже — снимаем это ограничение
@@ -4717,17 +4896,24 @@ class URLList(ctk.CTkScrollableFrame):
         self.entries = []
         self.add_row()
     
+    def _dot(self, widget, state: str):
+        widget.configure(fg_color=PALETTE[self.DOT.get(state, "border")])
+    
     def add_row(self, url=""):
         row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(fill="x", pady=4)
-        status = ctk.CTkLabel(row, text="⚪", width=24)
-        status.pack(side="left", padx=(0, 8))
-        add_tip(status, "⚪ пусто · 🟢 сайт распознан · ⚠️ сайт не поддерживается\n✅ скачано · ❌ ошибка")
-        entry = ctk.CTkEntry(row, placeholder_text="Вставьте сюда ссылку на объявление (Ctrl+V)",
-                             height=40, corner_radius=10,
+        row.pack(fill="x", pady=3)
+        holder = ctk.CTkFrame(row, width=22, height=40, fg_color="transparent")
+        holder.pack(side="left", padx=(2, 6))
+        holder.pack_propagate(False)
+        status = ctk.CTkFrame(holder, width=9, height=9, corner_radius=5, fg_color=PALETTE["border"])
+        status.place(relx=0.5, rely=0.5, anchor="center")
+        add_tip(holder, "Серый — пусто\nЗелёный — сайт распознан или фото скачаны\n"
+                        "Золотой — в работе\nКрасный — сайт не поддерживается или ошибка")
+        entry = ctk.CTkEntry(row, placeholder_text="Вставьте ссылку на объявление  ·  Ctrl+V",
+                             height=40, corner_radius=10, border_width=1, font=F(13),
                              fg_color=PALETTE["card_inner"], border_color=PALETTE["border"],
-                             text_color=PALETTE["text"], placeholder_text_color=PALETTE["text_dim"])
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+                             text_color=PALETTE["text"], placeholder_text_color=PALETTE["text_faint"])
+        entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
         add_tip(entry, "Скопируйте адрес объявления из браузера и вставьте сюда.\nПоддерживаются: AutoScout24, Otomoto, Mobile.de, Autoplius, Openlane")
         
         def _validate(e=None, w=entry, s=status):
@@ -4735,25 +4921,26 @@ class URLList(ctk.CTkScrollableFrame):
             u = w.get().strip()
             if not u:
                 w.configure(border_color=PALETTE["border"])
-                s.configure(text="⚪")
+                self._dot(s, "empty")
                 return
             full = u if u.startswith("http") else "https://" + u
             if detect_site(full) != "unknown":
-                w.configure(border_color=PALETTE["success"])
-                s.configure(text="🟢")
+                w.configure(border_color=PALETTE["border"])
+                self._dot(s, "valid")
             else:
                 w.configure(border_color=PALETTE["danger"])
-                s.configure(text="⚠️")
+                self._dot(s, "invalid")
         
         entry.bind("<KeyRelease>", _validate)
-        entry.bind("<FocusIn>",  lambda e, w=entry: w.configure(border_color=PALETTE["gold"]))
+        entry.bind("<FocusIn>",  lambda e, w=entry: w.configure(border_color=PALETTE["gold_dim"]))
         entry.bind("<FocusOut>", _validate)
         if url:
             entry.insert(0, url)
             _validate()
         Keyboard.setup(entry)
-        del_btn = ctk.CTkButton(row, text="✕", width=40, height=40, corner_radius=10,
-                     fg_color="transparent", hover_color=PALETTE["danger"],
+        del_btn = ctk.CTkButton(row, text="" if icon("close") else "✕", image=icon("close", 12, PALETTE["text_dim"]),
+                     width=40, height=40, corner_radius=10,
+                     fg_color="transparent", hover_color=PALETTE["card_inner"],
                      text_color=PALETTE["text_dim"],
                      command=lambda: self._remove(row))
         del_btn.pack(side="right")
@@ -4763,6 +4950,7 @@ class URLList(ctk.CTkScrollableFrame):
     def _remove(self, row):
         if len(self.entries) <= 1:
             self.entries[0]["entry"].delete(0, "end")
+            self._dot(self.entries[0]["status"], "empty")
             return
         for i, e in enumerate(self.entries):
             if e["frame"] == row:
@@ -4772,19 +4960,17 @@ class URLList(ctk.CTkScrollableFrame):
     
     def clear_all(self):
         """Удаляет все ссылки"""
-        # Удаляем все строки кроме первой
         for e in self.entries[1:]:
             e["frame"].destroy()
         self.entries = self.entries[:1]
-        # Очищаем первую строку
         self.entries[0]["entry"].delete(0, "end")
-        self.entries[0]["status"].configure(text="⚪")
+        self._dot(self.entries[0]["status"], "empty")
     
     def get_urls(self) -> List[str]:
         return [u for _, u in self.get_urls_indexed()]
     
     def get_urls_indexed(self) -> List[Tuple[int, str]]:
-        """(индекс строки, URL) — чтобы статусы ✅/❌ вставали на правильные строки,
+        """(индекс строки, URL) — чтобы статусы вставали на правильные строки,
         даже если между ссылками есть пустые поля"""
         result = []
         for i, e in enumerate(self.entries):
@@ -4794,9 +4980,8 @@ class URLList(ctk.CTkScrollableFrame):
         return result
     
     def set_status(self, i: int, s: str):
-        icons = {"pending": "⚪", "running": "🔵", "success": "✅", "error": "❌"}
         if 0 <= i < len(self.entries):
-            self.entries[i]["status"].configure(text=icons.get(s, "⚪"))
+            self._dot(self.entries[i]["status"], s)
     
     def import_file(self):
         path = filedialog.askopenfilename(filetypes=[("Text", "*.txt")])
@@ -4811,7 +4996,7 @@ class URLList(ctk.CTkScrollableFrame):
                     else:
                         self.add_row(u)
                 return len(urls)
-            except:
+            except Exception:
                 pass
         return 0
 
@@ -4912,11 +5097,10 @@ class AuthWindow(ctk.CTk):
                             border_width=1, border_color=PALETTE["border"])
         card.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.86, relheight=0.88)
         
-        # Логотип-бейдж
-        badge = ctk.CTkFrame(card, width=64, height=64, corner_radius=18, fg_color=PALETTE["gold"])
-        badge.pack(pady=(34, 12))
-        badge.pack_propagate(False)
-        ctk.CTkLabel(badge, text="📸", font=ctk.CTkFont(size=30)).place(relx=0.5, rely=0.5, anchor="center")
+        # Логотип
+        self._logo = load_logo(72)
+        ctk.CTkLabel(card, text="" if self._logo else "PG", image=self._logo,
+                     font=F(26, "bold"), text_color=PALETTE["gold"]).pack(pady=(30, 12))
         
         ctk.CTkLabel(card, text="PHOTO GRABBER", font=F(26, "bold"),
                     text_color=PALETTE["text"]).pack()
@@ -5014,9 +5198,9 @@ class App(ctk.CTk):
         
         # Заголовок с пометкой режима
         if self.license_mode == "demo":
-            self.title(f"📸 {APP_NAME} v{VERSION} [ДЕМО]")
+            self.title("Photo Grabber PRO — демо-режим")
         else:
-            self.title(f"📸 {APP_NAME} v{VERSION}")
+            self.title("Photo Grabber PRO")
         
         # Окно подстраивается под экран: на ноутбуке 1366x768 оно не должно уходить за край
         try:
@@ -5045,6 +5229,7 @@ class App(ctk.CTk):
         
         # Иконка - с задержкой после полной инициализации
         self.after(100, self._setup_icon)
+        self.after(120, lambda: tint_title_bar(self))
         
         self.after(150, self.process_queue)
         self.after(500, self._load_ai)
@@ -5171,307 +5356,271 @@ class App(ctk.CTk):
         self.log("🧠 Загрузка AI модели...")
         if not MODELS_DIR.exists():
             self.log("❌ Папка models не найдена!")
-            self.ai_status.configure(text="❌ Нет моделей")
+            self.ai_status.configure(text="● нет модели", text_color=PALETTE["danger"])
             return
         ok, missing = clip_model.check_files()
         if not ok:
             self.log(f"❌ Нет файлов: {', '.join(missing)}")
-            self.ai_status.configure(text="❌ Нет моделей")
+            self.ai_status.configure(text="● нет модели", text_color=PALETTE["danger"])
             return
-        self.ai_status.configure(text="⏳ Загрузка...")
+        self.ai_status.configure(text="загружается", text_color=PALETTE["text_faint"])
         def load():
             success = clip_model.load()
             self.queue.put(("ai_loaded", success))
         Thread(target=load, daemon=True).start()
     
+    AI_LABELS = {"any": "Все фото", "exterior": "Только кузов", "interior": "Только салон"}
+
     def setup_ui(self):
-        self.configure(fg_color=PALETTE["bg"])
+        P = PALETTE
+        INNER = P["card_inner"]
+        self.configure(fg_color=P["bg"])
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
+        self.folder_var = ctk.StringVar(value=str(Path(self.config.save_folder).absolute()))
         
-        F = lambda s, w="normal": ctk.CTkFont(family="Segoe UI", size=s, weight=w)
-        CARD = PALETTE["card_inner"]
-        
-        # ══════════ SIDEBAR — как в привычной версии: всё сразу видно ══════════
-        side_box = ctk.CTkFrame(self, width=300, corner_radius=0, fg_color=PALETTE["sidebar"])
+        # ══════════ БОКОВАЯ ПАНЕЛЬ ══════════
+        side_box = ctk.CTkFrame(self, width=300, corner_radius=0, fg_color=P["sidebar"])
         side_box.grid(row=0, column=0, sticky="nsew")
         side_box.grid_propagate(False)
         side_box.pack_propagate(False)
         if self._compact:
             side = ctk.CTkScrollableFrame(side_box, corner_radius=0, fg_color="transparent",
-                                          scrollbar_button_color=PALETTE["border"],
-                                          scrollbar_button_hover_color=PALETTE["gold_dim"])
+                                          scrollbar_button_color=P["border"],
+                                          scrollbar_button_hover_color=P["gold_dim"])
         else:
             side = ctk.CTkFrame(side_box, corner_radius=0, fg_color="transparent")
         side.pack(fill="both", expand=True)
+        # тонкая граница между панелью и рабочей областью
+        ctk.CTkFrame(self, width=1, corner_radius=0, fg_color=P["border"]).grid(row=0, column=0, sticky="nse")
         
-        logo = ctk.CTkFrame(side, fg_color="transparent")
-        logo.pack(fill="x", padx=20, pady=(18, 10))
-        ctk.CTkLabel(logo, text="📸", font=ctk.CTkFont(size=28)).pack(side="left")
-        ctk.CTkLabel(logo, text=f"{APP_NAME}\nv{VERSION}", font=F(13, "bold"),
-                    text_color=PALETTE["text"], justify="left").pack(side="left", padx=10)
+        hero_w = 284 if self._compact else 300
+        art = compose_side_hero(hero_w, 176)
+        self._hero_img = ctk.CTkImage(light_image=art, dark_image=art, size=(hero_w, 176))
+        ctk.CTkLabel(side, text="", image=self._hero_img).pack(anchor="w")
+        ctk.CTkLabel(side, text="AutoScout24  ·  Otomoto  ·  Mobile.de\nAutoplius  ·  Openlane",
+                     font=F(11), justify="left", text_color=P["text_faint"]).pack(anchor="w", padx=22, pady=(2, 4))
         
-        def divider(pady=8):
-            ctk.CTkFrame(side, height=1, fg_color=PALETTE["border"]).pack(fill="x", padx=20, pady=pady)
+        def section(title: str):
+            row = ctk.CTkFrame(side, fg_color="transparent")
+            row.pack(fill="x", padx=22, pady=(18, 8))
+            ctk.CTkLabel(row, text=title, font=F(10, "bold"), text_color=P["gold"], height=14).pack(side="left")
+            ctk.CTkFrame(row, height=1, fg_color=P["border"]).pack(side="left", fill="x", expand=True, padx=(10, 0))
+            return row
         
-        def section(txt):
-            ctk.CTkLabel(side, text=txt, font=F(12, "bold"),
-                        text_color=PALETTE["gold"]).pack(anchor="w", padx=20, pady=(6, 6))
+        def check(text, var, tip, pady=5):
+            c = ctk.CTkCheckBox(side, text=text, variable=var, font=F(12), text_color=P["text"],
+                                checkbox_width=18, checkbox_height=18, corner_radius=5, border_width=2,
+                                fg_color=P["gold"], hover_color=P["gold_hover"], checkmark_color=P["on_gold"],
+                                border_color="#3A3F4B", command=self._save)
+            c.pack(anchor="w", padx=22, pady=pady)
+            add_tip(c, tip)
+            return c
         
-        ctk.CTkLabel(side, text="AutoScout24 · Otomoto · Mobile.de\nAutoplius · Openlane",
-                    font=F(10), justify="left",
-                    text_color=PALETTE["text_dim"]).pack(anchor="w", padx=20, pady=(0, 2))
-        divider()
+        def menu(parent, values, width, command):
+            return ctk.CTkOptionMenu(parent, values=values, width=width, height=30, corner_radius=8, font=F(12),
+                                     fg_color=INNER, button_color=INNER, button_hover_color=P["hover"],
+                                     text_color=P["text"], dropdown_fg_color=P["card"],
+                                     dropdown_hover_color=P["hover"], dropdown_text_color=P["text"],
+                                     dropdown_font=F(12), command=command)
         
-        # ── НАСТРОЙКИ ──
-        section("⚙️ НАСТРОЙКИ")
+        def field(text, tip=None):
+            row = ctk.CTkFrame(side, fg_color="transparent")
+            row.pack(fill="x", padx=22, pady=4)
+            lbl = ctk.CTkLabel(row, text=text, font=F(12), text_color=P["text_dim"])
+            lbl.pack(side="left")
+            if tip:
+                add_tip(lbl, tip)
+            return row
         
-        ctk.CTkLabel(side, text="📁 Папка:", font=F(12),
-                    text_color=PALETTE["text"]).pack(anchor="w", padx=20, pady=(2, 2))
-        ff = ctk.CTkFrame(side, fg_color="transparent")
-        ff.pack(fill="x", padx=20)
-        self.folder_var = ctk.StringVar(value=str(Path(self.config.save_folder).absolute()))
-        fe = ctk.CTkEntry(ff, textvariable=self.folder_var, height=32, corner_radius=8,
-                          fg_color=CARD, border_color=PALETTE["border"], text_color=PALETTE["text"])
-        fe.pack(side="left", fill="x", expand=True)
-        Keyboard.setup(fe)
-        add_tip(fe, "Сюда сохраняются фото (папки по дате и названию авто)")
-        b = ctk.CTkButton(ff, text="...", width=38, height=32, corner_radius=8,
-                     fg_color=CARD, hover_color=PALETTE["border"],
-                     text_color=PALETTE["gold"], command=self._browse)
-        b.pack(side="right", padx=(6, 0))
-        add_tip(b, "Выбрать другую папку")
-        
+        # ── Настройки ──
+        section("НАСТРОЙКИ")
         self.headless_var = ctk.BooleanVar(value=self.config.headless)
-        c1 = ctk.CTkCheckBox(side, text="🖥️ Скрытый браузер", variable=self.headless_var, font=F(12),
-                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
-                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
-                       border_color=PALETTE["border"], command=self._save)
-        c1.pack(anchor="w", padx=20, pady=6)
-        add_tip(c1, "Включено — браузер работает невидимо в фоне (рекомендуется)")
-        
+        check("Скрытый браузер", self.headless_var, "Включено — браузер работает невидимо в фоне (рекомендуется)")
         self.auto_open_var = ctk.BooleanVar(value=self.config.auto_open_folder)
-        c2 = ctk.CTkCheckBox(side, text="📂 Открывать папку в конце", variable=self.auto_open_var, font=F(12),
-                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
-                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
-                       border_color=PALETTE["border"], command=self._save)
-        c2.pack(anchor="w", padx=20, pady=(0, 4))
-        add_tip(c2, "Когда фото скачаются — папка откроется сама")
+        check("Открывать папку в конце", self.auto_open_var, "Когда фото скачаются — папка откроется сама")
         
-        ctk.CTkLabel(side, text="🌐 Прокси (опционально):", font=F(12),
-                    text_color=PALETTE["text"]).pack(anchor="w", padx=20, pady=(6, 2))
+        ctk.CTkLabel(side, text="Прокси", font=F(12), text_color=P["text_dim"]).pack(anchor="w", padx=22, pady=(8, 3))
         self.proxy_var = ctk.StringVar(value=self.config.proxy)
-        pe = ctk.CTkEntry(side, textvariable=self.proxy_var, height=32, corner_radius=8,
-                          placeholder_text="http://ip:port", fg_color=CARD,
-                          border_color=PALETTE["border"], text_color=PALETTE["text"],
-                          placeholder_text_color=PALETTE["text_dim"])
-        pe.pack(fill="x", padx=20)
+        pe = ctk.CTkEntry(side, textvariable=self.proxy_var, height=32, corner_radius=8, border_width=1, font=F(12),
+                          placeholder_text="не используется", fg_color=INNER, border_color=P["border"],
+                          text_color=P["text"], placeholder_text_color=P["text_faint"])
+        pe.pack(fill="x", padx=22)
         Keyboard.setup(pe)
         pe.bind("<KeyRelease>", lambda e: self._save())
-        add_tip(pe, "Оставьте пустым, если прокси не нужен")
+        add_tip(pe, "Адрес вида http://ip:port. Оставьте пустым, если прокси не нужен")
         
-        divider()
-        # ── AI ФИЛЬТРАЦИЯ ──
-        section("🤖 AI ФИЛЬТРАЦИЯ")
-        
+        # ── ИИ-фильтр ──
+        ai_row = section("ИИ-ФИЛЬТР")
+        self.ai_status = ctk.CTkLabel(ai_row, text="загружается", font=F(11), text_color=P["text_faint"], height=14)
+        self.ai_status.pack(side="right", padx=(10, 0))
         self.use_ai_var = ctk.BooleanVar(value=self.config.use_ai_filter)
-        c3 = ctk.CTkCheckBox(side, text="Включить AI", variable=self.use_ai_var, font=F(12),
-                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
-                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
-                       border_color=PALETTE["border"], command=self._save)
-        c3.pack(anchor="w", padx=20, pady=2)
-        add_tip(c3, "AI оставляет только фото автомобиля и отсеивает лишнее")
+        check("Оставлять только фото автомобиля", self.use_ai_var,
+              "ИИ отсеивает рекламные слайды, документы и посторонние картинки")
         
-        tf = ctk.CTkFrame(side, fg_color="transparent")
-        tf.pack(fill="x", padx=20, pady=4)
-        l1 = ctk.CTkLabel(tf, text="Искать:", font=F(12), text_color=PALETTE["text"])
-        l1.pack(side="left")
-        add_tip(l1, "any — все фото авто\nexterior — только кузов\ninterior — только салон")
         self.ai_type_var = ctk.StringVar(value=self.config.ai_filter_type)
-        ctk.CTkOptionMenu(tf, values=["any", "exterior", "interior"], variable=self.ai_type_var,
-                         width=120, height=30, corner_radius=8, fg_color=CARD,
-                         button_color=PALETTE["gold_dim"], button_hover_color=PALETTE["gold"],
-                         text_color=PALETTE["text"], dropdown_fg_color=PALETTE["card"],
-                         command=lambda _: self._save()).pack(side="right")
+        row = field("Сохранять", "Все фото автомобиля, только кузов или только салон")
         
-        l2 = ctk.CTkLabel(side, text="Порог:", font=F(12), text_color=PALETTE["text"])
-        l2.pack(anchor="w", padx=20, pady=(6, 2))
-        add_tip(l2, "Выше — строже отбор. Стандарт: 70%")
-        self.threshold = ctk.CTkSlider(side, from_=0.3, to=0.9, number_of_steps=12,
-                                       progress_color=PALETTE["gold"], button_color=PALETTE["gold"],
-                                       button_hover_color=PALETTE["gold_hover"], fg_color=CARD,
+        def pick_type(label):
+            self.ai_type_var.set(next((k for k, v in self.AI_LABELS.items() if v == label), "any"))
+            self._save()
+        m = menu(row, list(self.AI_LABELS.values()), 150, pick_type)
+        m.set(self.AI_LABELS.get(self.config.ai_filter_type, "Все фото"))
+        m.pack(side="right")
+        
+        row = field("Строгость", "Выше — строже отбор. Стандарт: 70%")
+        self.threshold_lbl = ctk.CTkLabel(row, text=f"{self.config.ai_threshold:.0%}",
+                                          font=F(12, "bold"), text_color=P["gold"])
+        self.threshold_lbl.pack(side="right")
+        self.threshold = ctk.CTkSlider(side, from_=0.3, to=0.9, number_of_steps=12, height=14,
+                                       progress_color=P["gold"], button_color=P["gold"],
+                                       button_hover_color=P["gold_hover"], fg_color=INNER,
                                        command=self._on_threshold)
         self.threshold.set(self.config.ai_threshold)
-        self.threshold.pack(fill="x", padx=20)
-        self.threshold_lbl = ctk.CTkLabel(side, text=f"{self.config.ai_threshold:.0%}",
-                                          font=F(12, "bold"), text_color=PALETTE["gold"])
-        self.threshold_lbl.pack(anchor="e", padx=20)
+        self.threshold.pack(fill="x", padx=20, pady=(0, 2))
         
-        self.ai_status = ctk.CTkLabel(side, text="⏳ AI загружается...", font=F(11),
-                                      text_color=PALETTE["text_dim"])
-        self.ai_status.pack(pady=(6, 2))
-        
-        divider()
-        # ── ПРОИЗВОДИТЕЛЬНОСТЬ ──
-        section("⚡ ПРОИЗВОДИТЕЛЬНОСТЬ")
-        
-        cf = ctk.CTkFrame(side, fg_color="transparent")
-        cf.pack(fill="x", padx=20, pady=3)
-        ctk.CTkLabel(cf, text="💾 Кэш:", font=F(12), text_color=PALETTE["text"]).pack(side="left")
-        self.cache_var = ctk.StringVar(value=str(self.config.cache_size_mb))
-        ctk.CTkOptionMenu(cf, values=["256", "512", "1024", "2048"], variable=self.cache_var,
-                         width=100, height=30, corner_radius=8, fg_color=CARD,
-                         button_color=PALETTE["gold_dim"], button_hover_color=PALETTE["gold"],
-                         text_color=PALETTE["text"], dropdown_fg_color=PALETTE["card"],
-                         command=lambda _: self._save()).pack(side="right")
-        
-        wf = ctk.CTkFrame(side, fg_color="transparent")
-        wf.pack(fill="x", padx=20, pady=3)
-        ctk.CTkLabel(wf, text="🔄 Потоков:", font=F(12), text_color=PALETTE["text"]).pack(side="left")
+        # ── Скорость ──
+        section("СКОРОСТЬ")
+        row = field("Одновременных загрузок", "Сколько фото скачивается одновременно. Стандарт: 8")
         self.workers_var = ctk.StringVar(value=str(self.config.download_workers))
-        ctk.CTkOptionMenu(wf, values=["4", "6", "8", "12", "16"], variable=self.workers_var,
-                         width=100, height=30, corner_radius=8, fg_color=CARD,
-                         button_color=PALETTE["gold_dim"], button_hover_color=PALETTE["gold"],
-                         text_color=PALETTE["text"], dropdown_fg_color=PALETTE["card"],
-                         command=lambda _: self._save()).pack(side="right")
-        
+        m = menu(row, ["4", "6", "8", "12", "16"], 76, lambda _: self._save())
+        m.configure(variable=self.workers_var)
+        m.pack(side="right")
+        row = field("Кэш, МБ", "Память под временные файлы. Стандарт: 512")
+        self.cache_var = ctk.StringVar(value=str(self.config.cache_size_mb))
+        m = menu(row, ["256", "512", "1024", "2048"], 76, lambda _: self._save())
+        m.configure(variable=self.cache_var)
+        m.pack(side="right")
         self.skip_var = ctk.BooleanVar(value=self.config.skip_validation)
-        ctk.CTkCheckBox(side, text="📥 Без фильтра размера", variable=self.skip_var, font=F(12),
-                       text_color=PALETTE["text"], fg_color=PALETTE["gold"],
-                       hover_color=PALETTE["gold_hover"], checkmark_color=PALETTE["bg"],
-                       border_color=PALETTE["border"], command=self._save).pack(anchor="w", padx=20, pady=(8, 10))
+        check("Сохранять и маленькие картинки", self.skip_var,
+              "Выключено — фото меньше 300 px пропускаются (рекомендуется)", pady=(8, 14))
         
         self.theme_menu = None
         
-        # ══════════ MAIN ══════════
+        # ══════════ РАБОЧАЯ ОБЛАСТЬ ══════════
         main = ctk.CTkFrame(self, fg_color="transparent")
-        main.grid(row=0, column=1, sticky="nsew", padx=20, pady=20)
+        main.grid(row=0, column=1, sticky="nsew", padx=22, pady=20)
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(3, weight=1)
         
         # Куда сохраняем — всегда на виду, меняется в один клик
-        fbar = ctk.CTkFrame(main, corner_radius=12, fg_color=PALETTE["card"],
-                            border_width=1, border_color=PALETTE["border"])
+        fbar = ctk.CTkFrame(main, corner_radius=14, fg_color=P["card"], border_width=1, border_color=P["border"])
         fbar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        ctk.CTkLabel(fbar, text="📁 Сохранять в:", font=F(12, "bold"),
-                     text_color=PALETTE["text"]).pack(side="left", padx=(16, 8), pady=10)
-        self.upd_btn = ctk.CTkButton(fbar, text=f"⟳ v{VERSION}", width=96, height=30, corner_radius=8, font=F(11),
-                                     fg_color="transparent", hover_color=CARD, text_color=PALETTE["text_dim"],
+        ctk.CTkLabel(fbar, text="СОХРАНЯТЬ В", font=F(10, "bold"),
+                     text_color=P["text_faint"]).pack(side="left", padx=(18, 12), pady=13)
+        self.upd_btn = ctk.CTkButton(fbar, text=f"v{VERSION}", width=84, height=30, corner_radius=8, font=F(11),
+                                     image=icon("refresh", 12, P["text_dim"]), compound="left",
+                                     fg_color="transparent", hover_color=INNER, text_color=P["text_dim"],
                                      command=lambda: self.check_updates(manual=True))
-        self.upd_btn.pack(side="right", padx=(4, 10))
+        self.upd_btn.pack(side="right", padx=(2, 10))
         add_tip(self.upd_btn, "Проверить обновления программы")
-        bo = ctk.CTkButton(fbar, text="Открыть", width=84, height=30, corner_radius=8, font=F(12),
-                           fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["text"],
-                           command=self._open_folder)
+        bo = ghost_button(fbar, "Открыть", self._open_folder, "folder", width=100, height=30)
         bo.pack(side="right", padx=4)
         add_tip(bo, "Открыть эту папку в Проводнике")
-        bch = ctk.CTkButton(fbar, text="Изменить…", width=96, height=30, corner_radius=8, font=F(12, "bold"),
-                            fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["gold"],
-                            command=self._browse)
+        bch = ghost_button(fbar, "Изменить", self._browse, "edit", width=104, height=30, accent=True)
         bch.pack(side="right", padx=4)
         add_tip(bch, "Выбрать другую папку для объявлений")
-        self.folder_lbl = ctk.CTkLabel(fbar, textvariable=self.folder_var, anchor="w",
-                                       font=ctk.CTkFont(family="Consolas", size=12),
-                                       text_color=PALETTE["gold"])
+        self.folder_lbl = ctk.CTkLabel(fbar, textvariable=self.folder_var, anchor="w", font=F(13),
+                                       text_color=P["text"])
         self.folder_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
         add_tip(self.folder_lbl, "Внутри создаётся папка с датой, а в ней — папка на каждое объявление")
         
-        url_card = Card(main, title="🔗 Ссылки на объявления")
+        url_card = Card(main, title="Ссылки на объявления")
         url_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
-        
-        bf = ctk.CTkFrame(url_card, fg_color="transparent")
-        bf.pack(fill="x", padx=16, pady=(0, 8))
-        ba = ctk.CTkButton(bf, text="➕ Добавить", width=110, height=32, corner_radius=8, font=F(12),
-                     fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["gold"],
-                     command=lambda: self.url_list.add_row())
-        ba.pack(side="left", padx=(0, 8))
-        add_tip(ba, "Добавить строку для ещё одной ссылки")
-        bi = ctk.CTkButton(bf, text="📄 Импорт", width=100, height=32, corner_radius=8, font=F(12),
-                     fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["text"],
-                     command=self._import)
-        bi.pack(side="left", padx=(0, 8))
-        add_tip(bi, "Загрузить список ссылок из .txt")
-        bc = ctk.CTkButton(bf, text="🗑️ Очистить все", width=120, height=32, corner_radius=8, font=F(12),
-                     fg_color="transparent", border_width=1, border_color=PALETTE["border"],
-                     hover_color=CARD, text_color=PALETTE["text_dim"],
-                     command=lambda: self.url_list.clear_all())
-        bc.pack(side="left")
+        bc = line_button(url_card.head, "Очистить", lambda: self.url_list.clear_all(), "delete", width=104, height=28)
+        bc.pack(side="right")
         add_tip(bc, "Убрать все ссылки")
+        bi = ghost_button(url_card.head, "Из файла", self._import, "import", width=104, height=28)
+        bi.pack(side="right", padx=8)
+        add_tip(bi, "Загрузить список ссылок из .txt, по одной на строку")
+        ba = ghost_button(url_card.head, "Добавить", lambda: self.url_list.add_row(), "add",
+                          width=104, height=28, accent=True)
+        ba.pack(side="right")
+        add_tip(ba, "Добавить строку для ещё одной ссылки")
         
-        self.url_list = URLList(url_card, height=60 if self._compact else 190)
-        self.url_list.pack(fill="x", padx=16, pady=(0, 14))
+        self.url_list = URLList(url_card, height=56 if self._compact else 190)
+        self.url_list.pack(fill="x", padx=12, pady=(0, 12))
         
         self.stats_widget = StatsWidget(main)
         self.stats_widget.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         
-        log_card = Card(main, title="📋 Журнал операций")
+        log_card = Card(main, title="Журнал")
         log_card.grid(row=3, column=0, sticky="nsew")
-        
-        status_row = ctk.CTkFrame(log_card, fg_color="transparent")
-        status_row.pack(fill="x", padx=16, pady=(0, 6))
-        rb = ctk.CTkButton(status_row, text="Отчёт для разработчика", width=170, height=26, corner_radius=8,
-                           font=F(11), fg_color="transparent", border_width=1, border_color=PALETTE["border"],
-                           hover_color=CARD, text_color=PALETTE["text_dim"], command=self._make_report)
+        rb = line_button(log_card.head, "Отчёт для разработчика", self._make_report, "report", width=196, height=28)
         rb.pack(side="right")
         add_tip(rb, "Если сайт не открылся или фото скачались не так: кнопка сохранит на рабочий стол файл "
                     "с журналом и снимками последних страниц. Его нужно отправить разработчику")
-        self.status_label = ctk.CTkLabel(status_row, text="🟢 Готов к работе",
-                                         font=F(12, "bold"), text_color=PALETTE["text"], anchor="w")
+        
+        status_row = ctk.CTkFrame(log_card, fg_color="transparent")
+        status_row.pack(fill="x", padx=18, pady=(0, 8))
+        self.status_dot = ctk.CTkFrame(status_row, width=8, height=8, corner_radius=4, fg_color=P["success"])
+        self.status_dot.pack(side="left", padx=(1, 10))
+        self.status_label = ctk.CTkLabel(status_row, text="Готов к работе", font=F(13), height=20,
+                                         text_color=P["text"], anchor="w")
         self.status_label.pack(side="left", fill="x", expand=True)
         
-        self.progress = ctk.CTkProgressBar(log_card, height=8, corner_radius=4,
-                                           progress_color=PALETTE["gold"], fg_color=CARD)
-        self.progress.pack(fill="x", padx=16, pady=(0, 8))
+        self.progress = ctk.CTkProgressBar(log_card, height=4, corner_radius=2,
+                                           progress_color=P["gold"], fg_color=INNER, border_width=0)
+        self.progress.pack(fill="x", padx=18, pady=(0, 10))
         self.progress.set(0)
         
-        self.log_box = ctk.CTkTextbox(log_card, corner_radius=10,
+        self.log_box = ctk.CTkTextbox(log_card, corner_radius=10, wrap="word",
                                       font=ctk.CTkFont(family="Consolas", size=12),
-                                      fg_color=PALETTE["log_bg"], text_color=PALETTE["log_text"],
-                                      border_width=1, border_color=PALETTE["border"])
-        self.log_box.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+                                      fg_color=P["log_bg"], text_color=P["log_text"],
+                                      border_width=1, border_color=P["border"],
+                                      scrollbar_button_color=P["border"],
+                                      scrollbar_button_hover_color=P["gold_dim"])
+        self.log_box.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        for tag, color in (("ts", P["text_faint"]), ("info", P["log_text"]), ("ok", P["success"]),
+                           ("err", P["danger"]), ("warn", P["warn"]), ("save", P["gold"]), ("dim", P["text_dim"])):
+            self.log_box.tag_config(tag, foreground=color)
         Keyboard.setup(self.log_box)
         
         ctrl = ctk.CTkFrame(main, fg_color="transparent")
-        ctrl.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+        ctrl.grid(row=4, column=0, sticky="ew", pady=(14, 0))
         
-        self.start_btn = ctk.CTkButton(ctrl, text="🚀 Запустить", font=F(15, "bold"),
-                                       height=45, width=180, corner_radius=10,
-                                       fg_color=PALETTE["gold"], hover_color=PALETTE["gold_hover"],
-                                       text_color="#14161C", command=self.start)
-        self.start_btn.pack(side="left", padx=(0, 12))
+        self.start_btn = ctk.CTkButton(ctrl, text="Скачать фото", font=F(14, "bold"),
+                                       image=icon("play", 14, P["on_gold"]), compound="left",
+                                       height=46, width=196, corner_radius=10,
+                                       fg_color=P["gold"], hover_color=P["gold_hover"],
+                                       text_color=P["on_gold"], text_color_disabled="#6B5F45",
+                                       command=self.start)
+        self.start_btn.pack(side="left", padx=(0, 10))
         add_tip(self.start_btn, "Начать скачивание фото по всем ссылкам")
         
-        self.stop_btn = ctk.CTkButton(ctrl, text="⏹ Стоп", height=45, width=120, corner_radius=10,
-                                      font=F(13, "bold"), fg_color=PALETTE["danger"],
-                                      hover_color=PALETTE["danger_hover"], command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=(0, 12))
+        self.stop_btn = ctk.CTkButton(ctrl, text="Стоп", height=46, width=112, corner_radius=10, font=F(13, "bold"),
+                                      image=icon("stop", 12, P["danger"]), compound="left",
+                                      fg_color="transparent", border_width=1, border_color=P["border"],
+                                      hover_color=P["danger_hover"], text_color=P["danger"],
+                                      text_color_disabled=P["text_faint"], command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(0, 10))
         add_tip(self.stop_btn, "Прервать — уже скачанные фото останутся")
         
-        ctk.CTkButton(ctrl, text="🧹 Очистить", height=45, width=120, corner_radius=10, font=F(12),
-                     fg_color="transparent", border_width=1, border_color=PALETTE["border"],
-                     hover_color=CARD, text_color=PALETTE["text_dim"],
-                     command=lambda: self.log_box.delete("1.0", "end")).pack(side="left")
+        bclr = line_button(ctrl, "Очистить журнал", lambda: self.log_box.delete("1.0", "end"), width=140, height=46,
+                           corner_radius=10)
+        bclr.pack(side="left")
         
-        ctk.CTkButton(ctrl, text="ℹ️ О программе", height=45, width=130, corner_radius=10, font=F(12),
-                     fg_color="transparent", border_width=1, border_color=PALETTE["border"],
-                     hover_color=CARD, text_color=PALETTE["text_dim"],
-                     command=self._show_about).pack(side="right", padx=(12, 0))
-        
-        bfo = ctk.CTkButton(ctrl, text="📂 Папка", height=45, width=110, corner_radius=10, font=F(12, "bold"),
-                     fg_color=CARD, hover_color=PALETTE["border"], text_color=PALETTE["gold"],
-                     command=self._open_folder)
+        babout = line_button(ctrl, "О программе", self._show_about, "info", width=132, height=46, corner_radius=10)
+        babout.pack(side="right", padx=(10, 0))
+        bfo = ghost_button(ctrl, "Папка с фото", self._open_folder, "folder", width=140, height=46,
+                           corner_radius=10, accent=True)
         bfo.pack(side="right")
         add_tip(bfo, "Открыть папку с фото")
     
     def set_status(self, text: str):
         try:
-            self.status_label.configure(text=text)
+            kind = mark_kind(text)
+            color = {"ok": "success", "err": "danger", "warn": "warn"}.get(kind, "gold")
+            self.status_dot.configure(fg_color=PALETTE[color])
+            self.status_label.configure(text=strip_marks(text).strip())
         except Exception:
             pass
     
     def log(self, msg: str):
-        ts = time.strftime('%H:%M:%S')
-        self.log_box.insert("end", f"[{ts}] {msg}\n")
+        if set(msg.strip()) <= {"─", "=", "-"} and msg.strip():
+            return  # строки-разделители больше не нужны
+        self.log_box.insert("end", time.strftime("%H:%M:%S") + "   ", "ts")
+        self.log_box.insert("end", strip_marks(msg) + "\n", mark_kind(msg))
         self.log_box.see("end")
     
     def _browse(self):
@@ -5523,7 +5672,7 @@ class App(ctk.CTk):
             return
         self._upd_busy = True
         if manual:
-            self.upd_btn.configure(text="⟳ Проверяю…")
+            self.upd_btn.configure(text="Проверяю…")
         
         def work():
             try:
@@ -5535,9 +5684,10 @@ class App(ctk.CTk):
     
     def _on_update_info(self, info, error, manual: bool):
         self._upd_busy = False
-        self.upd_btn.configure(text=f"⟳ v{VERSION}")
+        self.upd_btn.configure(text=f"v{VERSION}")
         if info:
-            self.upd_btn.configure(text=f"⬆ Обновить до {info['version']}", text_color=PALETTE["gold"])
+            self.upd_btn.configure(text=f"Обновить до {info['version']}", text_color=PALETTE["gold"], width=150,
+                                   image=icon("download", 12, PALETTE["gold"]))
             self._update_info = info
             if manual or info["version"] != self.config.skipped_version:
                 self.config.skipped_version = info["version"]  # сам больше не всплывает, кнопка остаётся
@@ -5832,10 +5982,10 @@ class App(ctk.CTk):
                     self._show_no_browser()
                 elif item[0] == "ai_loaded":
                     if item[1]:
-                        self.ai_status.configure(text="✅ AI готов")
+                        self.ai_status.configure(text="● готов", text_color=PALETTE["success"])
                         self.log("✅ AI модель загружена!")
                     else:
-                        self.ai_status.configure(text="❌ Ошибка")
+                        self.ai_status.configure(text="● ошибка", text_color=PALETTE["danger"])
                         self.log(f"❌ {clip_model.load_error}")
         except Empty:
             pass
@@ -6112,10 +6262,62 @@ def run_selftest() -> int:
             raise RuntimeError(f"модель не загрузилась: {clip_model.load_error}")
         is_car, cat, conf = clip_model.is_car_photo(Image.new("RGB", (640, 480), (120, 130, 140)), "any", 0.7)
         ctk.set_appearance_mode("dark")
+        arg = lambda name: next((a.split("=", 1)[1] for a in sys.argv if a.startswith(name + "=")), "")
+        from PIL import ImageGrab
+
+        def grab(win, path):
+            try:
+                x, y = win.winfo_rootx(), win.winfo_rooty()
+                ImageGrab.grab(bbox=(x, y, x + win.winfo_width(), y + win.winfo_height())).save(path)
+            except Exception as e:
+                logger.warning(f"selftest: снимок окна не сделан: {e}")
+
+        if arg("--shot-splash"):
+            root = ctk.CTk()
+            root.withdraw()
+            sp = SplashScreen(root, duration=60000)
+            for _ in range(8):
+                root.update()
+                time.sleep(0.1)
+            grab(sp, arg("--shot-splash"))
+            root.destroy()
+        if arg("--shot-auth"):
+            aw = AuthWindow()
+            for _ in range(10):
+                aw.update()
+                time.sleep(0.1)
+            grab(aw, arg("--shot-auth"))
+            aw.destroy()
+
         app = App(license_mode="licensed", selftest=True)
         for _ in range(12):
             app.update()
             time.sleep(0.1)
+        if "--demo" in sys.argv:
+            # заполненное состояние — так окно выглядит в работе
+            app.url_list.entries[0]["entry"].insert(0, "https://www.autoscout24.de/angebote/bmw-318-d-m-sport-diesel-schwarz")
+            app.url_list.add_row("https://www.otomoto.pl/osobowe/oferta/kia-stinger-2-0-t-gdi-gt-line")
+            app.url_list.set_status(0, "success")
+            app.url_list.set_status(1, "running")
+            for key, val in (("found", "38"), ("saved", "29"), ("exterior", "10"), ("interior", "19"),
+                             ("filtered", "3"), ("time", "0:27")):
+                app.stats_widget.labels[key].configure(text=val)
+            app.progress.set(0.62)
+            app.set_status("📥 Объявление 2 из 2 — скачиваю фото...")
+            app.start_btn.configure(state="disabled")
+            app.stop_btn.configure(state="normal")
+            for line in ("🔗 [1/2] AutoScout24: https://www.autoscout24.de/angebote/bmw-318-d-m-sport",
+                         "🚗 BMW 318 d M Sport, 1.Hand, Navi, LED", "💰 € 20990",
+                         "  ✅ Данные страницы: 29 фото", "📦 Загрузка: 29 фото, 8 потоков",
+                         "💾 photo_001_exterior_1600x1200.jpg", "💾 photo_002_exterior_1600x1200.jpg",
+                         "♻️ фото 7: повтор, пропущено", "🚫 фото 21: не автомобиль (уверенность ИИ 2%)",
+                         "✅ Сохранено 29 фото, отсеяно 3 → BMW_318_d_M_Sport",
+                         "⚠️ Сайт не пустил скрытый браузер — открываю обычное окно",
+                         "❌ Страница не открылась за 60 секунд"):
+                app.log(line)
+            for _ in range(6):
+                app.update()
+                time.sleep(0.1)
         if shot:
             try:
                 from PIL import ImageGrab

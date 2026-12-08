@@ -1,0 +1,52 @@
+name: ui-preview
+
+# Renders the real windows on Windows and uploads screenshots, so the design can be
+# reviewed before a release. Does not build or publish anything.
+on:
+  push:
+    branches: [main]
+    paths:
+      - photo_grabber.py
+      - side_hero.jpg
+      - fon.webp
+      - logo.png
+      - .github/workflows/ui-preview.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shots:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Screenshots
+        shell: pwsh
+        run: |
+          Set-Content -Path _edition.py -Value 'EDITION = "pro"' -Encoding ascii
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $s = (Resolve-Path shots).Path
+          $report = Join-Path $env:TEMP "photograbber_selftest.txt"
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "1920x1080: $_" }
+          python photo_grabber.py --selftest --demo "--shot=$s\desktop.png" "--shot-splash=$s\splash.png" "--shot-auth=$s\auth.png"
+          Get-Content $report -Encoding UTF8
+          try { Set-DisplayResolution -Width 1366 -Height 768 -Force } catch { Set-DisplayResolution -Width 1280 -Height 720 -Force }
+          python photo_grabber.py --selftest --demo "--shot=$s\laptop.png"
+          python photo_grabber.py --selftest "--shot=$s\laptop_empty.png"
+          Get-Content $report -Encoding UTF8
+          Get-ChildItem C:\Windows\Fonts -Filter "seg*" | Select-Object -ExpandProperty Name
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui
+          path: shots
+          if-no-files-found: ignore
