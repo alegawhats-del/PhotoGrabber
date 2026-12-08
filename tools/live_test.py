@@ -34,6 +34,7 @@ import os
 PER_SITE = int(os.environ.get("PG_PER_SITE", "2"))
 # evaluation mode: no AI filter, keep every photo (downscaled) and the text files for offline checks
 EVAL = os.environ.get("PG_EVAL") == "1"
+SEARCH_PAGE = int(os.environ.get("PG_SEARCH_PAGE", "1"))
 
 
 def expected_photo_count(driver, site):
@@ -183,6 +184,8 @@ def main():
         print("AI model failed:", pg.clip_model.load_error)
     summary = {}
     for site, (search_url, pattern) in SITES.items():
+        if SEARCH_PAGE > 1:
+            search_url += ("&" if "?" in search_url else "?") + f"page={SEARCH_PAGE}"
         if only and site not in only:
             continue
         print(f"\n=== {site} ===", flush=True)
