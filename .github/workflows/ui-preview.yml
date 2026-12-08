@@ -37,13 +37,15 @@ jobs:
           $s = (Resolve-Path shots).Path
           $report = Join-Path $env:TEMP "photograbber_selftest.txt"
           try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "1920x1080: $_" }
-          python photo_grabber.py --selftest --demo "--shot=$s\desktop.png" "--shot-splash=$s\splash.png" "--shot-auth=$s\auth.png" "--shot-about=$s\about.png" "--shot-folder=$s\folder.png" "--shot-update=$s\update.png"
+          python photo_grabber.py --selftest --demo --theme=dark "--shot=$s\desktop.png" "--shot-splash=$s\splash.png" "--shot-auth=$s\auth.png" "--shot-about=$s\about.png" "--shot-folder=$s\folder.png" "--shot-update=$s\update.png"
+          Get-Content $report -Encoding UTF8
+          python photo_grabber.py --selftest --demo --theme=dark --toggle-theme "--shot=$s\light.png" "--shot-folder=$s\light_folder.png" "--shot-about=$s\light_about.png"
+          Get-Content $report -Encoding UTF8
+          python photo_grabber.py --selftest --theme=light "--shot-auth=$s\light_auth.png" "--shot=$s\light_empty.png"
           Get-Content $report -Encoding UTF8
           try { Set-DisplayResolution -Width 1366 -Height 768 -Force } catch { Set-DisplayResolution -Width 1280 -Height 720 -Force }
-          python photo_grabber.py --selftest --demo "--shot=$s\laptop.png"
-          python photo_grabber.py --selftest "--shot=$s\laptop_empty.png"
-          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { }
-          python photo_grabber.py --selftest "--shot=$s\desktop_empty.png"
+          python photo_grabber.py --selftest --demo --theme=dark "--shot=$s\laptop.png"
+          python photo_grabber.py --selftest --demo --theme=light "--shot=$s\laptop_light.png"
           Get-Content $report -Encoding UTF8
           Get-ChildItem C:\Windows\Fonts -Filter "seg*" | Select-Object -ExpandProperty Name
       - uses: actions/upload-artifact@v4

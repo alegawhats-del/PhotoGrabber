@@ -86,7 +86,7 @@ jobs:
             $exe = Join-Path (Resolve-Path "dist/$dir") "Photo Grabber PRO.exe"
             $shot = Join-Path (Resolve-Path "shots") "$edition.png"
             if (Test-Path $report) { Remove-Item $report }
-            $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "--shot=$shot" -PassThru
+            $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "--toggle-theme", "--shot=$shot" -PassThru
             if (-not $p.WaitForExit(180000)) { $p.Kill(); Write-Host "${edition}: self-test timed out"; exit 1 }
             if (-not (Test-Path $report)) { Write-Host "${edition}: no self-test report"; exit 1 }
             $text = Get-Content $report -Raw -Encoding UTF8
