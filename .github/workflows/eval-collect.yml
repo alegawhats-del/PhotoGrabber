@@ -19,8 +19,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PG_EVAL: "1"
-      PG_PER_SITE: "16"
-      PG_SEARCH_PAGE: "4"
+      PG_PER_SITE: "3"
+      PG_SEARCH_PAGE: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

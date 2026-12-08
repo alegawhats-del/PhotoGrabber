@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import json
+import html as html_lib
 import time
 import threading
 import logging
@@ -626,6 +627,7 @@ class CLIPModelONNX:
     # Если меняете фразы — файл нужно пересчитать текстовой моделью CLIP (в сборку она не входит).
     
     def __init__(self):
+        self._probe: Optional[Tuple[np.ndarray, float]] = None
         self.models_dir = MODELS_DIR
         self.visual_session = None
         self.text_session = None
@@ -714,7 +716,12 @@ class CLIPModelONNX:
                 if npz_path.exists():
                     logger.info("📥 Loading precomputed text embeddings...")
                     data = np.load(str(npz_path))
-                    self._text_embeddings = {k: data[k].astype(np.float32) for k in data.files}
+                    self._text_embeddings = {k: data[k].astype(np.float32) for k in data.files
+                                             if not k.startswith("probe_")}
+                    # дообученный на реальных фото объявлений классификатор «автомобиль / не автомобиль»
+                    if "probe_w" in data.files and "probe_b" in data.files:
+                        self._probe = (data["probe_w"].astype(np.float32).flatten(),
+                                       float(data["probe_b"].flatten()[0]))
                 else:
                     logger.info("📥 Legacy mode: loading text model + tokenizer...")
                     self.text_session = ort.InferenceSession(
@@ -767,7 +774,14 @@ class CLIPModelONNX:
             exp_s = {k: np.exp(v * 100) for k, v in scores.items()}
             total = sum(exp_s.values())
             probs = {k: v / total for k, v in exp_s.items()}
-            return max(probs, key=probs.get), probs
+            if self._probe is not None:
+                # итоговая уверенность «это фото автомобиля»: среднее двух независимых оценок —
+                # по описаниям классов и по классификатору, обученному на фото из объявлений
+                w, b = self._probe
+                trained = 1.0 / (1.0 + float(np.exp(-(float(np.dot(emb, w)) + b))))
+                zero = probs.get("exterior", 0) + probs.get("interior", 0)
+                probs["_car"] = (zero + trained) / 2
+            return max((k for k in probs if not k.startswith("_")), key=probs.get), probs
         except Exception as e:
             logger.warning(f"Classify error: {e}")
             return "unknown", {}
@@ -778,15 +792,14 @@ class CLIPModelONNX:
         if cat not in ("exterior", "interior"):
             # в имя файла идёт только «exterior» или «interior»
             cat = "exterior" if probs.get("exterior", 0) >= probs.get("interior", 0) else "interior"
+        zero = probs.get("exterior", 0) + probs.get("interior", 0)
+        car = probs.get("_car", zero)
         if target == "any":
-            conf = probs.get("exterior", 0) + probs.get("interior", 0)
-            return conf > threshold, cat, conf
-        elif target == "exterior":
-            conf = probs.get("exterior", 0)
-            return conf > threshold, cat, conf
-        elif target == "interior":
-            conf = probs.get("interior", 0)
-            return conf > threshold, cat, conf
+            return bool(car > threshold), cat, float(car)
+        elif target in ("exterior", "interior"):
+            # доля нужного вида среди «кузов + салон», умноженная на уверенность, что это вообще автомобиль
+            conf = float(car * probs.get(target, 0) / zero) if zero > 1e-9 else 0.0
+            return bool(conf > threshold), cat, conf
         else:
             conf = 1 - probs.get("not_car", 0)
             return cat != "not_car", cat, conf
@@ -1060,6 +1073,28 @@ def phash64(img: Image.Image) -> int:
     low = (_DCT32 @ a @ _DCT32.T)[:8, :8]
     bits = (low > np.median(low)).flatten()
     return int("".join("1" if b else "0" for b in bits), 2)
+
+
+def html_to_text(raw: str) -> str:
+    """Описание из данных страницы приходит в HTML — превращаем в обычный текст с абзацами."""
+    if not raw:
+        return ""
+    t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", str(raw))
+    t = re.sub(r"(?i)<li[^>]*>", "\n• ", t)
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</ul>|</ol>|</h[1-6]>|</tr>", "\n", t)
+    t = re.sub(r"<[^>]+>", "", t)
+    t = html_lib.unescape(t).replace("\xa0", " ").replace("\r", "")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in t.split("\n")]
+    out: List[str] = []
+    for ln in lines:
+        if ln == "•":
+            continue
+        if not ln and (not out or not out[-1]):
+            continue
+        if ln.startswith("•") and len(out) >= 2 and not out[-1] and out[-2].startswith("•"):
+            out.pop()                        # пункты одного списка идут подряд, без пустых строк
+        out.append(ln)
+    return "\n".join(out).strip()
 
 
 def parse_price_text(text: str) -> str:
@@ -1576,6 +1611,21 @@ class CarDataExtractor:
         self.driver = driver
         self.url = url
         self.site = detect_site(url)
+        self._props: Optional[dict] = None
+    
+    def _page_props(self) -> dict:
+        """Данные объявления, которые сайт сам кладёт в страницу (__NEXT_DATA__).
+        Они полные и не зависят от вёрстки, поэтому описание и параметры берём отсюда."""
+        if self._props is None:
+            self._props = {}
+            try:
+                raw = self.driver.execute_script(
+                    "var e=document.getElementById('__NEXT_DATA__'); return e ? e.textContent : '';")
+                if raw:
+                    self._props = (json.loads(raw).get("props") or {}).get("pageProps") or {}
+            except Exception as e:
+                logger.debug(f"page data: {e}")
+        return self._props
     
     def extract(self) -> CarInfo:
         """Извлекает всю информацию в зависимости от сайта"""
@@ -1648,6 +1698,20 @@ class CarDataExtractor:
         info.energy = self._extract_section("environment-details-section", "Энергопотребление")
         info.equipment = self._extract_autoscout_equipment()
         info.color = self._extract_section("color-section", "Цвет и обивка")
+        try:
+            ld = self._page_props().get("listingDetails") or {}
+            info.description = html_to_text(ld.get("description") or "")
+            public = ((ld.get("prices") or {}).get("public") or {})
+            raw = public.get("priceRaw")
+            if isinstance(raw, (int, float)) and raw > 0:
+                # цена продажи из данных объявления: на странице рядом бывает ещё и ставка лизинга
+                info.price = f"€ {int(raw)}"
+            if not info.title:
+                veh = ld.get("vehicle") or {}
+                info.title = " ".join(x for x in [veh.get("make"), veh.get("model"),
+                                                  veh.get("modelVersionInput")] if x).strip()
+        except Exception as e:
+            logger.debug(f"AutoScout24 page data: {e}")
         return info
     
     def _extract_autoscout_title(self) -> str:
@@ -1811,7 +1875,64 @@ class CarDataExtractor:
         
         info.equipment = self._extract_otomoto_equipment()
         info.description = self._extract_otomoto_description()
+        try:
+            self._apply_otomoto_page_data(info)
+        except Exception as e:
+            logger.debug(f"Otomoto page data: {e}")
         return info
+    
+    OTOMOTO_GROUPS = {"basic_information": "basic_data", "financial_information": "basic_data",
+                      "condition_history": "history", "technical_specs": "technical", "ev_specs": "technical"}
+    OTOMOTO_LABELS = {"Przebieg", "Rodzaj paliwa", "Skrzynia biegów", "Typ nadwozia", "Pojemność skokowa",
+                      "Moc", "Rok produkcji", "Pojemność baterii", "Zasięg"}
+    OTOMOTO_MAIN = ["year", "mileage", "fuel_type", "gearbox", "body_type", "engine_capacity", "engine_power"]
+    
+    def _apply_otomoto_page_data(self, info: CarInfo) -> None:
+        """Полные данные объявления Otomoto: все группы параметров, комплектация, описание."""
+        ad = self._page_props().get("advert") or {}
+        if not ad:
+            return
+        if not info.title and ad.get("title"):
+            info.title = str(ad["title"]).strip()
+        price = ad.get("price") or {}
+        if not info.price and price.get("value"):
+            info.price = f"{price['value']} {price.get('currency') or 'PLN'}".strip()
+        
+        dom = dict(info.basic_data)          # то, что прочитано с экрана: там открыты скрытые в данных поля
+        groups: Dict[str, Dict[str, str]] = {"basic_data": {}, "history": {}, "technical": {}}
+        main: Dict[str, str] = {}
+        for d in ad.get("details") or []:
+            label = str(d.get("label") or "").strip()
+            value = str(d.get("value") or "").replace("\xa0", " ").strip()
+            if not label:
+                continue
+            if not value or re.match(r"^0x[0-9A-Za-z+/=.]{20,}$", value):
+                value = dom.get(label, "")   # дата регистрации и VIN в данных зашифрованы
+            if not value or self._should_exclude(label, value):
+                continue
+            groups[self.OTOMOTO_GROUPS.get(d.get("group"), "basic_data")][label] = value
+            if d.get("key") in self.OTOMOTO_MAIN:
+                main[d["key"]] = f"{label}\x00{value}"
+        if sum(len(g) for g in groups.values()) >= len(dom):
+            for label, value in dom.items():
+                if not any(label in g for g in groups.values()):
+                    groups["basic_data"][label] = value
+            info.basic_data, info.history, info.technical = groups["basic_data"], groups["history"], groups["technical"]
+            if main:
+                info.overview = dict(main[k].split("\x00") for k in self.OTOMOTO_MAIN if k in main)
+        
+        equipment: Dict[str, List[str]] = {}
+        for e in ad.get("equipment") or []:
+            items = [str(v.get("label") or "").strip() for v in (e.get("values") or []) if isinstance(v, dict)]
+            items = [i for i in items if i]
+            if items:
+                equipment[str(e.get("label") or "Wyposażenie").strip()] = items
+        if sum(len(v) for v in equipment.values()) >= sum(len(v) for v in info.equipment.values()):
+            info.equipment = equipment or info.equipment
+        
+        text = html_to_text(ad.get("description") or "")
+        if len(text) >= len(info.description or ""):
+            info.description = text
     
     def _extract_otomoto_title(self) -> str:
         """Извлекает заголовок Otomoto"""
@@ -1945,6 +2066,8 @@ class CarDataExtractor:
                         if len(p_elements) >= 2:
                             label = p_elements[0].text.strip()
                             value = p_elements[1].text.strip().replace('\xa0', ' ')
+                            if value in self.OTOMOTO_LABELS and label not in self.OTOMOTO_LABELS:
+                                label, value = value, label      # на сайте сначала значение, потом подпись
                             
                             if label and value and not self._should_exclude(label, value):
                                 result[label] = value
@@ -3353,7 +3476,7 @@ class CarDataExtractor:
             lines.append("-" * 40)
             lines.append("ОПИСАНИЕ")
             lines.append("-" * 40)
-            lines.append(info.description[:2000])  # Ограничиваем длину
+            lines.append(info.description.strip())
             lines.append("")
         
         lines.append(separator)
