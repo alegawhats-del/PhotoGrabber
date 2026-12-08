@@ -2175,7 +2175,7 @@ class CarDataExtractor:
             value = str(d.get("value") or "").replace("\xa0", " ").strip()
             if not label:
                 continue
-            if not value or re.match(r"^0x[0-9A-Za-z+/=.]{20,}$", value):
+            if not value or re.match(r"^[0-9A-Za-z+/=.]{28,}$", value) and re.search(r"=\.\d+\.|==$|^0x", value):
                 value = dom.get(label, "")   # дата регистрации и VIN в данных зашифрованы
             if not value or self._should_exclude(label, value):
                 continue
@@ -4780,7 +4780,6 @@ def compose_side_hero(w: int = 300, h: int = 176, k: int = 2) -> Image.Image:
     if title is not None and sub is not None:
         draw_tracked(d, (22 * k, 24 * k), "PHOTO GRABBER", title, DARK["text"], tracking=2.4 * k)
         x = draw_tracked(d, (22 * k, 51 * k), "PRO", sub, DARK["gold"], tracking=2.2 * k)
-        d.text((x + 10 * k, 51 * k), f"v{VERSION}", font=sub, fill=DARK["text_dim"])
     return base
 
 
@@ -5604,8 +5603,10 @@ class SettingsDialog(Dialog):
     def _switch(self, row, var, command=None):
         P = PALETTE
         sw = ctk.CTkSwitch(row, text="", variable=var, width=46, switch_width=42, switch_height=22,
-                           progress_color=P["gold"], button_color="#FFFFFF", button_hover_color="#F2F2F2",
-                           fg_color=P["border"], command=command or self.apply)
+                           progress_color=P["gold"], fg_color=P["border"],
+                           button_color="#FFFFFF" if current_theme() == "dark" else "#2B303B",
+                           button_hover_color="#F2F2F2" if current_theme() == "dark" else "#171A21",
+                           command=command or self.apply)
         sw.pack(side="right")
         return sw
 
@@ -6193,7 +6194,7 @@ class App(ctk.CTk):
         self.ai_status = ctk.CTkLabel(ai_row, text="загружается", font=F(11), text_color=P["text_faint"], height=14)
         self.ai_status.pack(side="right", padx=(10, 0))
         self.use_ai_var = ctk.BooleanVar(value=self.config.use_ai_filter)
-        check("Оставлять только фото автомобиля", self.use_ai_var,
+        check("Только фото автомобиля", self.use_ai_var,
               "ИИ отсеивает рекламные слайды, документы и посторонние картинки")
         
         self.ai_type_var = ctk.StringVar(value=self.config.ai_filter_type)
@@ -6232,7 +6233,8 @@ class App(ctk.CTk):
         self.proxy_dot.pack(side="left", padx=(12, 8), pady=14)
         self.proxy_lbl = ctk.CTkLabel(prow, text="", font=F(12), text_color=P["text"], anchor="w")
         self.proxy_lbl.pack(side="left", fill="x", expand=True)
-        bpx = ctk.CTkButton(prow, text="Настроить", width=88, height=26, corner_radius=7, font=F(11),
+        bpx = ctk.CTkButton(prow, text="" if icon("edit") else "…", image=icon("edit", 13, P["gold"]),
+                            width=32, height=26, corner_radius=7, font=F(11),
                             fg_color="transparent", hover_color=P["hover"], text_color=P["gold"],
                             border_width=1, border_color=P["border"],
                             command=lambda: self.open_settings("proxy"))
