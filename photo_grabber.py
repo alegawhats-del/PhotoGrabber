@@ -195,7 +195,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.2.0"
+VERSION = "4.2.1"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -5528,6 +5528,11 @@ class App(ctk.CTk):
         add_tip(rb, "Если сайт не открылся или фото скачались не так: кнопка сохранит на рабочий стол файл "
                     "с журналом и снимками последних страниц. Его нужно отправить разработчику")
         
+        bclr = line_button(log_card.head, "Очистить", lambda: self.log_box.delete("1.0", "end"), "delete",
+                           width=104, height=28)
+        bclr.pack(side="right", padx=8)
+        add_tip(bclr, "Очистить журнал")
+        
         status_row = ctk.CTkFrame(log_card, fg_color="transparent")
         status_row.pack(fill="x", padx=18, pady=(0, 8))
         self.status_dot = ctk.CTkFrame(status_row, width=8, height=8, corner_radius=4, fg_color=P["success"])
@@ -5573,10 +5578,6 @@ class App(ctk.CTk):
                                       text_color_disabled=P["text_faint"], command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 10))
         add_tip(self.stop_btn, "Прервать — уже скачанные фото останутся")
-        
-        bclr = line_button(ctrl, "Очистить журнал", lambda: self.log_box.delete("1.0", "end"), width=140, height=46,
-                           corner_radius=10)
-        bclr.pack(side="left")
         
         babout = line_button(ctrl, "О программе", self._show_about, "info", width=132, height=46, corner_radius=10)
         babout.pack(side="right", padx=(10, 0))
