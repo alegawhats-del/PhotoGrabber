@@ -30,7 +30,10 @@ SITES = {
 # sites that answered the plain browser with a block page on the CI machine: try the
 # undetected driver in a visible window and give the check time to pass
 UNDETECTED = {"autoplius", "mobile_de", "openlane"}
-PER_SITE = 2
+import os
+PER_SITE = int(os.environ.get("PG_PER_SITE", "2"))
+# evaluation mode: no AI filter, keep every photo (downscaled) and the text files for offline checks
+EVAL = os.environ.get("PG_EVAL") == "1"
 
 
 def expected_photo_count(driver, site):
@@ -127,7 +130,8 @@ def run_listing(driver, site, url, tag, cfg):
     if rec["blocked"]:
         driver.save_screenshot(str(OUT / f"{tag}_blocked.png"))
         return rec
-    info = pg.CarDataExtractor(driver, url).extract()
+    extractor = pg.CarDataExtractor(driver, url)
+    info = extractor.extract()
     rec["title"], rec["price"] = info.title, info.price
     rec["data_fields"] = {k: len(getattr(info, k) or {}) for k in
                           ("overview", "basic_data", "history", "technical", "equipment", "color")}
@@ -150,7 +154,15 @@ def run_listing(driver, site, url, tag, cfg):
     rec["sizes"] = sorted({f.stem.split("_")[-1] for f in folder.glob("photo_*.jpg")})
     if found:
         rec["size_probe"] = probe_sizes(pipe.session, site, found[0], collector.fallbacks.get(found[0]))
-    contact_sheet(folder, OUT / f"{tag}_sheet.jpg")
+    if EVAL:
+        rec["text_files"] = [Path(f).name for f in extractor.save_to_file(info, str(folder)) if f]
+        rec["description_chars"] = len(info.description or "")
+        for f in folder.glob("photo_*.jpg"):
+            im = Image.open(f).convert("RGB")
+            im.thumbnail((512, 512))
+            im.save(f, quality=82)
+    else:
+        contact_sheet(folder, OUT / f"{tag}_sheet.jpg")
     (OUT / f"{tag}_log.txt").write_text("\n".join(str(x) for x in lines), encoding="utf-8")
     return rec
 
@@ -158,7 +170,7 @@ def run_listing(driver, site, url, tag, cfg):
 def main():
     only = sys.argv[1:]
     cfg = pg.AppConfig()
-    cfg.use_ai_filter = True
+    cfg.use_ai_filter = not EVAL
     print("browsers:", pg.find_browsers(), "| undetected available:", pg.UC_AVAILABLE)
     if not pg.clip_model.load():
         print("AI model failed:", pg.clip_model.load_error)

@@ -1,0 +1,40 @@
+name: eval-collect
+
+# Collects real listing photos (no AI filter) and the generated text files, so the AI filter
+# and the data extraction can be measured offline. Not part of the release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/eval-collect.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      PG_EVAL: "1"
+      PG_PER_SITE: "12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run
+        shell: pwsh
+        run: |
+          Set-Content -Path _edition.py -Value 'EDITION = "free"' -Encoding ascii
+          python tools/live_test.py autoscout24 otomoto
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval
+          path: out_live
+          if-no-files-found: ignore
