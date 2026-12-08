@@ -5084,8 +5084,9 @@ class AuthWindow(ctk.CTk):
         self._art = ctk.CTkImage(light_image=art, dark_image=art, size=(360, 460))
         ctk.CTkLabel(self, text="", image=self._art).place(x=0, y=0)
         
-        form = ctk.CTkFrame(self, fg_color="transparent")
-        form.place(x=360, y=0, relheight=1.0, width=420)
+        form = ctk.CTkFrame(self, width=420, height=460, corner_radius=0, fg_color=P["card"])
+        form.place(x=360, y=0)
+        form.pack_propagate(False)
         pad = 44
         ctk.CTkLabel(form, text="Активация", font=F(24, "bold"), text_color=P["text"]).pack(anchor="w", padx=pad, pady=(58, 6))
         ctk.CTkLabel(form, text="Введите лицензионный ключ, чтобы открыть\nполную версию программы.",
