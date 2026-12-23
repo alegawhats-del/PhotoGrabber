@@ -198,7 +198,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.3.2"
+VERSION = "4.3.3"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -1446,10 +1446,8 @@ def normalize_url(url: str, base: str = "") -> str:
             # Для Autoplius просто возвращаем чистый URL без query
             clean = urlunparse((scheme, parsed.netloc, parsed.path, "", "", ""))
             # Конвертируем миниатюры в полноразмерные (ann_4_ -> ann_3_)
-            if "/ann_4_" in clean:
-                clean = clean.replace("/ann_4_", "/ann_3_")
-            elif "/ann_5_" in clean:
-                clean = clean.replace("/ann_5_", "/ann_3_")
+            # ann_2_ — полный размер (до 1920 px); остальные номера — уменьшенные копии того же фото
+            clean = re.sub(r"/ann_(?:3|4|5|7|25)_", "/ann_2_", clean)
             return clean
         
         # Специальная обработка для Openlane CDN
@@ -2999,19 +2997,63 @@ class CarDataExtractor:
     # AUTOPLIUS.LT EXTRACTION
     # ═══════════════════════════════════════════════════════════════
     
+    AUTOPLIUS_JS = r"""
+    const txt = e => (e ? e.textContent : '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    const out = {title: '', price: '', key: [], tech: [], features: [], description: '', photos: []};
+    const year = txt(document.querySelector('.title-and-parameters-container .title-year'));
+    const name = txt(document.querySelector('.title-and-parameters-container .title-text'));
+    out.title = [name, year].filter(Boolean).join(', ');
+    const p = document.querySelector('.announcement-price .price');
+    if (p) {
+        const c = p.cloneNode(true);
+        c.querySelectorAll('.cash-usage-limit-container, .price-discount, del, s').forEach(x => x.remove());
+        out.price = txt(c);
+    }
+    document.querySelectorAll('.featured-parameters .featured-paramter-text-container').forEach(b => {
+        const l = txt(b.querySelector('.featured-title')), v = txt(b.querySelector('.featured-parameter'));
+        if (l && v) out.key.push([l, v]);
+    });
+    const seen = new Set();
+    document.querySelectorAll('.announcement-parameters-content .parameter-row').forEach(r => {
+        const l = txt(r.querySelector('.parameter-label')), v = txt(r.querySelector('.parameter-value'));
+        if (l && v && !seen.has(l)) { seen.add(l); out.tech.push([l, v]); }
+    });
+    document.querySelectorAll('.features-container .feature-row').forEach(r => {
+        const items = Array.from(r.querySelectorAll('.feature-item')).map(txt).filter(Boolean);
+        if (items.length) out.features.push([txt(r.querySelector('.feature-label')) || 'Įranga', items]);
+    });
+    const d = document.querySelector('.announcement-description');
+    out.description = d ? d.innerHTML : '';
+    try {
+        (window.mediaGalleryItems || []).forEach(m => { if (m && m.type === 'photo' && m.url) out.photos.push(m.url); });
+    } catch (e) {}
+    return JSON.stringify(out);
+"""
+
     def _extract_autoplius(self, info: CarInfo) -> CarInfo:
-        """Извлечение данных с Autoplius.lt"""
-        
-        # КРИТИЧЕСКИ ВАЖНО: Ждем загрузки страницы
+        """Autoplius.lt: заголовок и цена, ключевые показатели, «Techninė informacija»,
+        «Ypatumai / įranga» по группам и «Aprašymas». Читаем блоки страницы по их именам."""
         try:
-            # Ждем появления цены (индикатор полной загрузки)
             WebDriverWait(self.driver, 10).until(
                 EC.presence_of_element_located((By.CSS_SELECTOR, ".announcement-price, .price, [class*='price']"))
             )
-            time.sleep(0.5)  # Дополнительная задержка для JavaScript
+            time.sleep(0.5)
         except TimeoutException:
             logger.warning("Autoplius: Таймаут ожидания загрузки цены")
-        
+        data = {}
+        try:
+            data = json.loads(self.driver.execute_script("return (() => {" + self.AUTOPLIUS_JS + "})()") or "{}")
+        except Exception as e:
+            logger.debug(f"Autoplius page data: {e}")
+        if data.get("title") and (data.get("tech") or data.get("price")):
+            info.title = data["title"]
+            info.price = data.get("price", "")
+            info.overview = {k: v for k, v in data.get("key", []) if v}
+            info.technical = {k: v for k, v in data.get("tech", []) if v and not self._should_exclude(k, v)}
+            info.equipment = {k: v for k, v in data.get("features", []) if v}
+            info.description = html_to_text(data.get("description", ""))
+            return info
+        # прежний способ — если сайт отдал страницу в другой вёрстке
         info.title = self._extract_autoplius_title()
         info.price = self._extract_autoplius_price()
         info.overview = self._extract_autoplius_params()
@@ -4188,6 +4230,16 @@ class Collector:
         
         # Специальная обработка для Autoplius
         if self.site == "autoplius":
+            try:
+                # Полная галерея объявления лежит в данных страницы: все фото в полном размере и по порядку
+                gallery = self.driver.execute_script(
+                    "return (window.mediaGalleryItems || []).filter(function(m) { return m && m.type === 'photo' && m.url; })"
+                    ".map(function(m) { return m.url; });") or []
+                if gallery:
+                    self.cb("log", f"✅ Autoplius: галерея объявления, {len(gallery)} фото")
+                    return gallery
+            except Exception as e:
+                logger.debug(f"Autoplius gallery: {e}")
             try:
                 self.cb("log", "🔍 Autoplius: поиск изображений...")
                 
