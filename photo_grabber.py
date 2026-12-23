@@ -198,7 +198,7 @@ def set_taskbar_icon(window, icon_path: str) -> bool:
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "4.3.0"
+VERSION = "4.3.1"
 APP_NAME = "Photo Grabber PRO AI"
 
 # ═══ РЕДАКЦИЯ ═══
@@ -2644,8 +2644,62 @@ class CarDataExtractor:
 # MOBILE.DE EXTRACTION
 # ═══════════════════════════════════════════════════════════════
 
+    MOBILE_JS = r"""
+        const txt = e => (e ? e.textContent : '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+        const label = e => {              // подпись без кнопки «i», сноска «2» -> «²»
+            if (!e) return '';
+            const c = e.cloneNode(true);
+            c.querySelectorAll('button, svg').forEach(x => x.remove());
+            c.querySelectorAll('sup').forEach(x => { x.textContent = x.textContent.replace(/[0-9]/g, d => '⁰¹²³⁴⁵⁶⁷⁸⁹'[d]); });
+            return txt(c);
+        };
+        const out = {title: '', price: '', key: [], tech: [], features: [], description: ''};
+        const t = document.querySelector('[data-testid="vip-ad-title"]');
+        if (t) {
+            const box = t.closest('[aria-label]');
+            const sub = box ? Array.from(box.children).filter(x => !x.contains(t)).map(txt).join(' ') : '';
+            out.title = (box && box.getAttribute('aria-label')) || (txt(t) + ' ' + sub).trim();
+        }
+        out.price = txt(document.querySelector('[data-testid="vip-price-label"]'));
+        const seen = new Set();
+        document.querySelectorAll('[data-testid^="vip-key-features-list-item-"]').forEach(it => {
+            const v = it.querySelector('h4');
+            const l = v && v.previousElementSibling ? label(v.previousElementSibling) : '';
+            if (l && v && !seen.has(l)) { seen.add(l); out.key.push([l, txt(v)]); }
+        });
+        const tb = document.querySelector('[data-testid="vip-technical-data-box"]');
+        if (tb) tb.querySelectorAll('dt').forEach(dt => {
+            const dd = dt.nextElementSibling;
+            if (dd && dd.tagName === 'DD' && label(dt)) out.tech.push([label(dt), txt(dd)]);
+        });
+        const fl = document.querySelector('[data-testid="vip-features-list"]');
+        if (fl) fl.querySelectorAll('li').forEach(li => { const v = txt(li); if (v) out.features.push(v); });
+        const d = document.querySelector('[data-testid="vip-vehicle-description-text"]');
+        out.description = d ? d.innerHTML : '';
+        return JSON.stringify(out);
+    """
+
     def _extract_mobile_de(self, info: CarInfo) -> CarInfo:
-        """Извлечение данных с Mobile.de"""
+        """Mobile.de: заголовок и цена, ключевые показатели, «Technische Daten», «Ausstattung»
+        и «Fahrzeugbeschreibung laut Anbieter». Блоки берём по служебным меткам страницы (data-testid) —
+        они не меняются при смене оформления; читаем и свёрнутые блоки, нажимать «показать всё» не нужно."""
+        data = {}
+        try:
+            data = json.loads(self.driver.execute_script(self.MOBILE_JS) or "{}")
+        except Exception as e:
+            logger.debug(f"Mobile.de page data: {e}")
+        if data.get("title") or data.get("tech"):
+            info.title = data.get("title", "")
+            info.price = data.get("price", "")
+            info.overview = {k: v for k, v in data.get("key", []) if v}
+            info.technical = {k: v for k, v in data.get("tech", []) if v and not self._should_exclude(k, v)}
+            if data.get("features"):
+                info.equipment = {"Ausstattung": data["features"]}
+            info.description = html_to_text(data.get("description", ""))
+            if not info.price:
+                info.price = self._extract_mobile_price()
+            return info
+        # прежний способ — если сайт отдал страницу в старой вёрстке
         info.title = self._extract_mobile_title()
         info.price = self._extract_mobile_price()
         info.overview = self._extract_mobile_params()
@@ -3725,7 +3779,7 @@ class CarDataExtractor:
         
         if info.equipment:
             lines.append("-" * 40)
-            lines.append("КОМПЛЕКТАЦИЯ" if info.site in ("autoscout24", "openlane") else "WYPOSAŻENIE")
+            lines.append("WYPOSAŻENIE" if info.site == "otomoto" else "КОМПЛЕКТАЦИЯ")
             lines.append("-" * 40)
             for category, items in info.equipment.items():
                 lines.append(f"\n{category}:")
@@ -4052,6 +4106,29 @@ class Collector:
         
         # Специальная обработка для Mobile.de
         if self.site == "mobile_de":
+            try:
+                # Галерея объявления целиком есть в разметке: по слайду на фото, в порядке показа.
+                # Берём только её — без миниатюр, карты, рекламы и картинок из блоков ниже.
+                gallery = self.driver.execute_script(r"""
+                    var box = document.querySelector('[data-testid="image-gallery"]');
+                    if (!box) return [];
+                    var out = [];
+                    box.querySelectorAll('img').forEach(function(img) {
+                        var best = '', bw = 0;
+                        (img.getAttribute('srcset') || '').split(',').forEach(function(part) {
+                            var p = part.trim().split(/\s+/), w = parseInt(p[1]) || 0;
+                            if (p[0] && w >= bw) { bw = w; best = p[0]; }
+                        });
+                        best = best || img.getAttribute('src') || '';
+                        if (best && out.indexOf(best) === -1) out.push(best);
+                    });
+                    return out;
+                """) or []
+                if gallery:
+                    self.cb("log", f"✅ Mobile.de: галерея объявления, {len(gallery)} фото")
+                    return gallery
+            except Exception as e:
+                logger.debug(f"Mobile.de gallery: {e}")
             try:
                 gallery_imgs = self.driver.find_elements(
                     By.CSS_SELECTOR, 
