@@ -1,7 +1,7 @@
 {
-  "version": "4.3.2",
+  "version": "4.3.3",
   "date": "2026-12-23",
-  "notes": "Что нового в 4.3.2\n\n- «Скрытый браузер» теперь действительно не мешает: если сайт (например, Mobile.de) не пускает скрытый браузер, окно открывается за краем экрана, а не поверх вашей работы.\n- Окно браузера появится на экране только тогда, когда сайт просит пройти проверку «я не робот».",
-  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.2/PhotoGrabber-Setup-4.3.2.exe",
-  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.2/PhotoGrabberFree-Setup-4.3.2.exe"
+  "notes": "Что нового в 4.3.3\n\n- Autoplius: в текстовый файл попадают заголовок и цена, ключевые показатели, вся «Techninė informacija», комплектация «Ypatumai / įranga» по группам и текст «Aprašymas».\n- Autoplius: фото скачиваются в полном размере (до 1920 px вместо 900 px), только из галереи объявления и по порядку.",
+  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.3/PhotoGrabber-Setup-4.3.3.exe",
+  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.3/PhotoGrabberFree-Setup-4.3.3.exe"
 }
