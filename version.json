@@ -1,7 +1,7 @@
 {
-  "version": "4.3.1",
+  "version": "4.3.2",
   "date": "2026-12-23",
-  "notes": "Что нового в 4.3.1\n\n- Mobile.de: в текстовый файл попадают заголовок и цена, ключевые показатели, все «Technische Daten», список «Ausstattung» и полный текст «Fahrzeugbeschreibung laut Anbieter».\n- Mobile.de: скачиваются только фото из галереи объявления, в том же порядке — без миниатюр, карты и картинок из рекламных блоков.\n- Раздел с комплектацией в файле теперь называется «КОМПЛЕКТАЦИЯ» для всех сайтов, кроме Otomoto.",
-  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.1/PhotoGrabber-Setup-4.3.1.exe",
-  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.1/PhotoGrabberFree-Setup-4.3.1.exe"
+  "notes": "Что нового в 4.3.2\n\n- «Скрытый браузер» теперь действительно не мешает: если сайт (например, Mobile.de) не пускает скрытый браузер, окно открывается за краем экрана, а не поверх вашей работы.\n- Окно браузера появится на экране только тогда, когда сайт просит пройти проверку «я не робот».",
+  "setup": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.2/PhotoGrabber-Setup-4.3.2.exe",
+  "setup_free": "https://github.com/alegawhats-del/PhotoGrabber/releases/download/v4.3.2/PhotoGrabberFree-Setup-4.3.2.exe"
 }
