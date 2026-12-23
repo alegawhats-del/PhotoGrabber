@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Content -Path _edition.py -Value 'EDITION = "free"' -Encoding ascii
-          python tools/live_test.py autoscout24 otomoto
+          python tools/live_test.py --urls
       - uses: actions/upload-artifact@v4
         if: always()
         with:

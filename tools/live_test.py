@@ -175,8 +175,68 @@ def run_listing(driver, site, url, tag, cfg):
     return rec
 
 
+def run_urls(urls, cfg):
+    """Exact links given by the user: open each the way the program does (hidden window, then a visible one,
+    then the undetected driver) and record which attempt got through."""
+    summary = {"urls": []}
+    attempts = [("standard, hidden", lambda: pg.create_driver(True, None)),
+                ("standard, visible", lambda: pg.create_driver(False, None)),
+                ("undetected, visible", lambda: pg.create_driver_undetected(False, None))]
+    for n, url in enumerate(urls, 1):
+        site = pg.detect_site(url)
+        entry = {"url": url, "site": site, "attempts": []}
+        summary["urls"].append(entry)
+        print(f"\n=== {n}: {site} ===", flush=True)
+        if site == "unknown":
+            continue
+        for name, make in attempts:
+            if name.startswith("undetected") and not pg.UC_AVAILABLE:
+                continue
+            driver = None
+            tag = f"url{n}_{name.split(',')[0]}_{'hidden' if 'hidden' in name else 'visible'}"
+            try:
+                driver = make()
+                driver.set_page_load_timeout(60)
+                driver.get(url)
+                for _ in range(12):
+                    time.sleep(2)
+                    if not pg.page_blocked(driver):
+                        break
+                pg.close_cookies(driver)
+                rec = run_listing(driver, site, url, tag, cfg)
+                try:
+                    (OUT / f"{tag}_page.html").write_text(driver.page_source, encoding="utf-8", errors="replace")
+                    driver.save_screenshot(str(OUT / f"{tag}_shot.png"))
+                except Exception:
+                    pass
+            except Exception as e:
+                rec = {"exception": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-800:]}
+            finally:
+                if driver:
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
+            rec["driver"] = name
+            entry["attempts"].append(rec)
+            print(json.dumps({k: v for k, v in rec.items() if k not in ("trace", "url_samples")}, ensure_ascii=False), flush=True)
+            if rec.get("saved"):
+                break
+    (OUT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("\nsummary written")
+
+
 def main():
     only = sys.argv[1:]
+    url_file = ROOT / "tools" / "live_urls.txt"
+    if "--urls" in only:
+        urls = [u.strip() for u in url_file.read_text(encoding="utf-8").splitlines() if u.strip().startswith("http")]
+        cfg = pg.AppConfig()
+        cfg.use_ai_filter = True
+        print("browsers:", pg.find_browsers(), "| undetected available:", pg.UC_AVAILABLE)
+        if not pg.clip_model.load():
+            print("AI model failed:", pg.clip_model.load_error)
+        return run_urls(urls, cfg)
     cfg = pg.AppConfig()
     cfg.use_ai_filter = not EVAL
     print("browsers:", pg.find_browsers(), "| undetected available:", pg.UC_AVAILABLE)
