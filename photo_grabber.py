@@ -1590,7 +1590,13 @@ def find_browsers() -> List[Tuple[str, str]]:
     return found
 
 
-def _browser_options(kind: str, binary: str, headless: bool, proxy: Optional[str]):
+# Окно «за краем экрана»: сайт видит обычный браузер, а человек его не видит и оно не мешает работать.
+# Нужно для сайтов, которые не пускают по-настоящему скрытый браузер (Mobile.de).
+OFFSCREEN_ARGS = ("--window-position=-32000,-32000", "--disable-backgrounding-occluded-windows",
+                  "--disable-renderer-backgrounding", "--disable-background-timer-throttling")
+
+
+def _browser_options(kind: str, binary: str, headless: bool, proxy: Optional[str], offscreen: bool = False):
     opts = Options() if kind == "chrome" else EdgeOptions()
     opts.binary_location = binary
     for arg in ("--disable-blink-features=AutomationControlled", "--disable-infobars", "--no-sandbox",
@@ -1601,6 +1607,9 @@ def _browser_options(kind: str, binary: str, headless: bool, proxy: Optional[str
     opts.add_experimental_option("prefs", {"profile.default_content_setting_values.notifications": 2})
     if headless:
         opts.add_argument("--headless=new")
+    elif offscreen:
+        for arg in OFFSCREEN_ARGS:
+            opts.add_argument(arg)
     if proxy:
         opts.add_argument(f"--proxy-server={proxy}")
     return opts
@@ -1627,7 +1636,7 @@ def _start_browser(kind: str, opts):
         return driver_cls(service=svc, options=opts)
 
 
-def _finish_driver(drv, kind: str, headless: bool):
+def _finish_driver(drv, kind: str, headless: bool, offscreen: bool = False):
     """Убираем признаки автоматизации и запоминаем настоящий User-Agent браузера"""
     try:
         drv.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
@@ -1647,30 +1656,46 @@ def _finish_driver(drv, kind: str, headless: bool):
     drv.pg_user_agent = ua or USER_AGENT
     drv.pg_browser = kind
     drv.pg_headless = headless
+    drv.pg_offscreen = bool(offscreen and not headless)
+    if drv.pg_offscreen:
+        try:
+            drv.set_window_position(-32000, -32000)   # если браузер сам вернул окно на экран
+        except Exception:
+            pass
     return drv
 
 
-def create_driver(headless=True, proxy=None):
+def show_browser_window(drv) -> None:
+    """Возвращает окно из-за края экрана — когда нужна помощь человека (проверка «я не робот»)"""
+    try:
+        drv.set_window_position(60, 40)
+        drv.set_window_size(1280, 900)
+        drv.pg_offscreen = False
+    except Exception:
+        pass
+
+
+def create_driver(headless=True, proxy=None, offscreen=False):
     browsers = find_browsers()
     if not browsers:
         raise BrowserNotFound()
     errors = []
     for kind, binary in browsers:
         try:
-            drv = _start_browser(kind, _browser_options(kind, binary, headless, proxy))
-            return _finish_driver(drv, kind, headless)
+            drv = _start_browser(kind, _browser_options(kind, binary, headless, proxy, offscreen))
+            return _finish_driver(drv, kind, headless, offscreen)
         except Exception as e:
             logger.warning(f"Не удалось запустить {BROWSER_NAMES[kind]}: {e}")
             errors.append(f"{BROWSER_NAMES[kind]}: {str(e).splitlines()[0][:120]}")
     raise RuntimeError("Браузер не запустился. " + " | ".join(errors))
 
 
-def create_driver_undetected(headless=True, proxy=None):
+def create_driver_undetected(headless=True, proxy=None, offscreen=False):
     """Драйвер для сайтов с защитой Cloudflare (openlane.eu). Работает только с Chrome;
     без Chrome или при ошибке — обычный драйвер."""
     has_chrome = any(kind == "chrome" for kind, _ in find_browsers())
     if not UC_AVAILABLE or not has_chrome:
-        return create_driver(headless, proxy)
+        return create_driver(headless, proxy, offscreen)
     try:
         options = uc.ChromeOptions()
         for arg in ("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
@@ -1678,11 +1703,14 @@ def create_driver_undetected(headless=True, proxy=None):
             options.add_argument(arg)
         if proxy:
             options.add_argument(f"--proxy-server={proxy}")
+        if offscreen and not headless:
+            for arg in OFFSCREEN_ARGS:
+                options.add_argument(arg)
         drv = uc.Chrome(options=options, headless=headless, use_subprocess=True, version_main=None)
-        return _finish_driver(drv, "chrome", headless)
+        return _finish_driver(drv, "chrome", headless, offscreen)
     except Exception as e:
         logger.warning(f"undetected-chromedriver не запустился: {e} — обычный драйвер")
-        return create_driver(headless, proxy)
+        return create_driver(headless, proxy, offscreen)
 
 
 BLOCK_MARKERS = (
@@ -6744,6 +6772,13 @@ class App(ctk.CTk):
                 elif item[0] == "stats":
                     self.stats = item[1]
                     self.stats_widget.update(self.stats)
+                elif item[0] == "refocus":
+                    # браузер за краем экрана забрал фокус ввода — возвращаем его программе
+                    try:
+                        self.lift()
+                        self.focus_force()
+                    except Exception:
+                        pass
                 elif item[0] == "url_status":
                     self.url_list.set_status(item[1], item[2], *item[3:4])
                 elif item[0] == "finished":
@@ -6824,16 +6859,21 @@ class App(ctk.CTk):
             return driver
 
         if getattr(driver, "pg_headless", False):
-            put(("log", "🛡️ Сайт не пустил скрытый браузер — открываю обычное окно"))
+            put(("log", "🛡️ Сайт не пустил скрытый браузер — открываю окно за краем экрана, вам оно не помешает"))
             try:
                 driver.quit()
             except Exception:
                 pass
-            driver = make(False, proxy)
-            self._session_headless = False  # остальные ссылки тоже пойдут в обычном окне
+            driver = make(False, proxy, True)
+            self._session_headless = False  # остальные ссылки пойдут так же
+            self._session_offscreen = True
+            put(("refocus",))
             load(driver)
             if not page_blocked(driver):
                 return driver
+
+        if getattr(driver, "pg_offscreen", False):
+            show_browser_window(driver)   # дальше нужен человек — показываем окно
 
         put(("status", "🧩 Сайт просит проверку «я не робот» — пройдите её в окне браузера, жду 90 секунд"))
         put(("log", "🧩 Пройдите проверку в открывшемся окне браузера"))
@@ -6850,6 +6890,7 @@ class App(ctk.CTk):
         self.last_folder = None
         self.total_saved_session = 0
         self._session_headless = self.config.headless
+        self._session_offscreen = False
         proxies = self.config.active_proxies()
         rotate = self.config.proxy_rotate and len(proxies) > 1
         proxy = None
@@ -6885,8 +6926,10 @@ class App(ctk.CTk):
                     if driver is None or driver_kind != want or driver_proxy != proxy:
                         quit_driver()
                         make = create_driver_undetected if want == "uc" else create_driver
-                        driver = make(self._session_headless, proxy)
+                        driver = make(self._session_headless, proxy, self._session_offscreen)
                         driver_kind = want
+                        if getattr(driver, "pg_offscreen", False):
+                            self.queue.put(("refocus",))
                         driver_proxy = proxy
                         if spec:
                             self.queue.put(("log", f"🌍 Прокси: {spec.host}:{spec.port}"))

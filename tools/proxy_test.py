@@ -94,5 +94,43 @@ def main():
     print("OK")
 
 
+def offscreen():
+    """The fallback window for sites that refuse a hidden browser must stay off the screen and still work."""
+    from PIL import ImageGrab, ImageChops
+    before = ImageGrab.grab().convert("L")
+    driver = pg.create_driver(False, None, True)
+    try:
+        driver.set_page_load_timeout(60)
+        driver.get("https://www.otomoto.pl/osobowe")
+        time.sleep(4)
+        pg.close_cookies(driver)
+        links = driver.execute_script(
+            "return Array.from(document.querySelectorAll('a[href*=\"/osobowe/oferta/\"]')).map(a => a.href)") or []
+        url = links[0]
+        driver.get(url)
+        time.sleep(4)
+        after = ImageGrab.grab().convert("L")
+        diff = ImageChops.difference(before, after).point(lambda v: 255 if v > 24 else 0)
+        changed = sum(diff.histogram()[255:]) / (diff.size[0] * diff.size[1])
+        pos = driver.get_window_position()
+        raf = driver.execute_async_script(
+            "var cb = arguments[arguments.length - 1], n = 0, t = performance.now();"
+            "function f() { n++; if (performance.now() - t < 1000) requestAnimationFrame(f); else cb(n); } requestAnimationFrame(f);")
+        state = driver.execute_script("return document.visibilityState")
+        lines = []
+        found = pg.Collector(driver, url, pg.AppConfig(), lambda t, m: lines.append(m)).collect()
+        print(f"offscreen: position={pos} screen changed={changed:.1%} frames/s={raf} visibility={state} photos={len(found)}")
+        pg.show_browser_window(driver)
+        time.sleep(1)
+        print("shown:", driver.get_window_position())
+        if pos["x"] > -1000 or changed > 0.05 or len(found) < 3 or raf < 5:
+            print("FAIL")
+            sys.exit(1)
+        print("OK")
+    finally:
+        driver.quit()
+
+
 if __name__ == "__main__":
     main()
+    offscreen()
